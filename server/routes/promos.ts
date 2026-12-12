@@ -1,13 +1,26 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db, recordActivityLog } from '../db.ts';
-import { sanitizeText } from '../security.ts';
+import { parsePositiveIntId, sanitizeText } from '../security.ts';
 import { requireAuth } from '../middleware.ts';
 import { computePromotionStatus } from '../promoEngine.ts';
 
 export const promosRouter = Router();
 
 promosRouter.use(requireAuth);
+
+function requireApprovedActiveSeller(user: NonNullable<Request['authUser']>): string | null {
+  if (user.accountStatus !== 'Active') {
+    return 'Your seller account is currently restricted or inactive.';
+  }
+  const profile = db
+    .prepare(`SELECT application_status FROM seller_profiles WHERE user_id = ?`)
+    .get(user.id) as { application_status: string } | undefined;
+  if (!profile || profile.application_status !== 'Approved') {
+    return 'Only approved active sellers can create or manage promotional codes.';
+  }
+  return null;
+}
 
 const ALLOWED_CAMPAIGN_TYPES = new Set([
   'General Promotion',
@@ -36,7 +49,7 @@ function validateAndResolveSellerProducts(
     throw new Error('Please select at least one product for this promotion.');
   }
   const uniqueIds = Array.from(
-    new Set(rawProductIds.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0))
+    new Set(rawProductIds.map((v) => parsePositiveIntId(v)).filter((n): n is number => n !== null))
   );
   if (uniqueIds.length === 0) {
     throw new Error('Please select at least one product when targeting selected products.');
@@ -158,6 +171,10 @@ promosRouter.post('/', (req: Request, res: Response) => {
       error: 'Only approved seller accounts can create store promotional codes.',
     });
   }
+  const approvalErr = requireApprovedActiveSeller(user);
+  if (approvalErr) {
+    return res.status(403).json({ error: approvalErr });
+  }
 
   const title = sanitizeText(req.body?.title, 120);
   const code = sanitizeText(req.body?.code, 32).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -260,8 +277,13 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
   if (user.role !== 'seller' && user.role !== 'admin') {
     return res.status(403).json({ error: 'Only sellers can edit their promotions.' });
   }
+  if (user.role === 'seller') {
+    const approvalErr = requireApprovedActiveSeller(user);
+    if (approvalErr) return res.status(403).json({ error: approvalErr });
+  }
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const promo = db.prepare(`SELECT * FROM promo_codes WHERE id = ?`).get(id) as
     | Record<string, any>
     | undefined;
@@ -359,8 +381,13 @@ promosRouter.patch('/:id/extend', (req: Request, res: Response) => {
   if (user.role !== 'seller' && user.role !== 'admin') {
     return res.status(403).json({ error: 'Only sellers can manage their promotions.' });
   }
+  if (user.role === 'seller') {
+    const approvalErr = requireApprovedActiveSeller(user);
+    if (approvalErr) return res.status(403).json({ error: approvalErr });
+  }
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const newExpiresRaw = sanitizeText(req.body?.expiresAt, 40);
   const newExpires = new Date(newExpiresRaw);
 
@@ -403,7 +430,8 @@ promosRouter.patch('/:id/end', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Only sellers can manage their promotions.' });
   }
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const promo = db.prepare(`SELECT * FROM promo_codes WHERE id = ?`).get(id) as
     | Record<string, any>
     | undefined;
@@ -430,8 +458,13 @@ promosRouter.patch('/:id/reactivate', (req: Request, res: Response) => {
   if (user.role !== 'seller' && user.role !== 'admin') {
     return res.status(403).json({ error: 'Only sellers can manage their promotions.' });
   }
+  if (user.role === 'seller') {
+    const approvalErr = requireApprovedActiveSeller(user);
+    if (approvalErr) return res.status(403).json({ error: approvalErr });
+  }
 
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const promo = db.prepare(`SELECT * FROM promo_codes WHERE id = ?`).get(id) as
     | Record<string, any>
     | undefined;

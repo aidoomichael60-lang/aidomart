@@ -1,10 +1,16 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db } from '../db.ts';
-import { sanitizeText } from '../security.ts';
+import { createRateLimiter, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { evaluateCartPromotions, normalizePromoCodesInput } from '../promoEngine.ts';
 
 export const marketplaceRouter = Router();
+
+const publicLookupLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 40,
+  prefix: 'public_lookup',
+});
 
 function formatProductRow(row: Record<string, any>) {
   return {
@@ -540,8 +546,8 @@ marketplaceRouter.post('/cart-check', (req: Request, res: Response) => {
 });
 
 marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
-  if (!Number.isFinite(id)) {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
     return res.status(400).json({ error: 'Invalid product ID.' });
   }
 
@@ -659,8 +665,8 @@ marketplaceRouter.get('/sellers', (req: Request, res: Response) => {
 });
 
 marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) => {
-  const sellerUserId = Number(req.params.sellerUserId);
-  if (!Number.isFinite(sellerUserId)) {
+  const sellerUserId = parsePositiveIntId(req.params.sellerUserId);
+  if (!sellerUserId) {
     return res.status(400).json({ error: 'Invalid seller ID.' });
   }
 
@@ -709,7 +715,7 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
   });
 });
 
-marketplaceRouter.post('/promo/validate', (req: Request, res: Response) => {
+marketplaceRouter.post('/promo/validate', publicLookupLimiter, (req: Request, res: Response) => {
   const codes = normalizePromoCodesInput(req.body?.codes, req.body?.code);
   if (codes.length === 0) {
     return res.status(400).json({ error: 'Please enter a promotional code.' });
@@ -759,7 +765,7 @@ marketplaceRouter.post('/promo/validate', (req: Request, res: Response) => {
   }
 });
 
-marketplaceRouter.get('/track/:reference', (req: Request, res: Response) => {
+marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, res: Response) => {
   const ref = sanitizeText(req.params.reference, 40).toUpperCase();
   if (!ref) {
     return res.status(400).json({ error: 'Please enter a valid order tracking code.' });

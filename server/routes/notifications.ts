@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db } from '../db.ts';
 import { requireAuth } from '../middleware.ts';
+import { parsePositiveIntId } from '../security.ts';
 
 export const notificationsRouter = Router();
 
@@ -48,8 +49,16 @@ notificationsRouter.get('/', (req: Request, res: Response) => {
 
 notificationsRouter.post('/:id/read', (req: Request, res: Response) => {
   const userId = req.authUser!.id;
-  const id = Number(req.params.id);
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(id, userId);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid notification ID.' });
+  }
+  const upd = db
+    .prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`)
+    .run(id, userId);
+  if (upd.changes === 0) {
+    return res.status(404).json({ error: 'Notification not found.' });
+  }
   return res.json({ ok: true, ...getNotificationCounts(userId) });
 });
 

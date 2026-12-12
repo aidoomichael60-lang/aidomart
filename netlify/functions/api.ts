@@ -166,7 +166,7 @@ async function restoreUploadsIfNeeded(reqPath: string, method: string): Promise<
       // keep raw filename if malformed URI encoding
     }
     const fileName = path.basename(rawBase);
-    if (!fileName) return;
+    if (!fileName || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/.test(fileName) || fileName.includes('..')) return;
     const localPath = path.join(cachedMiddlewareModule.PUBLIC_UPLOAD_DIR, fileName);
     if (fs.existsSync(localPath)) return;
     try {
@@ -192,7 +192,7 @@ async function restoreUploadsIfNeeded(reqPath: string, method: string): Promise<
       const listed = await store.list({ prefix: 'uploads/private/' });
       for (const item of listed.blobs || []) {
         const fileName = path.basename(item.key);
-        if (!fileName) continue;
+        if (!fileName || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/.test(fileName) || fileName.includes('..')) continue;
         const localPath = path.join(cachedMiddlewareModule.PRIVATE_UPLOAD_DIR, fileName);
         if (fs.existsSync(localPath)) continue;
         const data = await store.get(item.key, { type: 'arrayBuffer', ...readOpts });

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import crypto from 'node:crypto';
 import { db, createNotification } from '../db.ts';
-import { escapeHtml, generateOrderReference, sanitizeText } from '../security.ts';
+import { escapeHtml, generateOrderReference, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
 import {
@@ -126,6 +126,9 @@ function formatOrderDetail(orderRow: Record<string, any>) {
 buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (req: Request, res: Response) => {
   try {
     const buyer = req.authUser!;
+    if (buyer.accountStatus !== 'Active') {
+      return res.status(403).json({ error: 'Your buyer account is currently restricted from placing new orders.' });
+    }
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
     const fulfillmentMethod = req.body?.fulfillmentMethod === 'Pickup' ? 'Pickup' : 'Delivery';
     const deliveryAddress = sanitizeText(req.body?.deliveryAddress, 300);
@@ -135,6 +138,15 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
 
     if (rawItems.length === 0) {
       return res.status(400).json({ error: 'Your shopping cart is empty.' });
+    }
+    if (rawItems.length > 50) {
+      return res.status(400).json({ error: 'A single checkout cannot exceed 50 line items.' });
+    }
+    for (const item of rawItems) {
+      const qty = Math.floor(Number(item?.quantity));
+      if (!Number.isInteger(qty) || qty <= 0 || qty > 999) {
+        return res.status(400).json({ error: 'Each cart item quantity must be between 1 and 999.' });
+      }
     }
     if (!buyerPhone) {
       return res.status(400).json({ error: 'A contact telephone number is required for checkout.' });
@@ -417,7 +429,10 @@ buyerRouter.get('/buyer/orders', requireAuth, requireRole('buyer'), (req: Reques
 });
 
 buyerRouter.get('/buyer/orders/:id', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const row = db
     .prepare(
       `SELECT o.*, sp.business_name AS seller_business_name, sp.verified_badge AS seller_verified_badge,
@@ -437,7 +452,10 @@ buyerRouter.get('/buyer/orders/:id', requireAuth, requireRole('buyer'), (req: Re
 });
 
 buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const buyer = req.authUser!;
 
   const order = db
@@ -471,8 +489,8 @@ buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('b
   if (paymentMethod.toLowerCase().includes('bank') && !order.bank_enabled) {
     return res.status(400).json({ error: 'This seller has not enabled Bank Transfer payments.' });
   }
-  if (!Number.isFinite(amountReported) || amountReported <= 0) {
-    return res.status(400).json({ error: 'Please enter the exact amount you paid.' });
+  if (!Number.isFinite(amountReported) || amountReported <= 0 || amountReported > 10_000_000) {
+    return res.status(400).json({ error: 'Please enter the exact valid amount you paid.' });
   }
 
   const payment = db.prepare(`SELECT id, status FROM payments WHERE order_id = ?`).get(orderId) as
@@ -521,7 +539,10 @@ buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('b
 });
 
 buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), async (req: Request, res: Response) => {
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const buyer = req.authUser!;
   const reason = sanitizeText(req.body?.reason, 400);
 
@@ -648,7 +669,10 @@ buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), 
 });
 
 buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('buyer'), async (req: Request, res: Response) => {
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const buyer = req.authUser!;
   const reason = sanitizeText(req.body?.reason, 350);
   const refundDetails = sanitizeText(req.body?.refundDetails, 200);
@@ -766,12 +790,15 @@ buyerRouter.get('/buyer/reviews/eligible', requireAuth, requireRole('buyer'), (r
 
 buyerRouter.post('/buyer/reviews', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const buyer = req.authUser!;
-  const orderId = Number(req.body?.orderId);
-  const productId = Number(req.body?.productId);
+  if (buyer.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your account is currently restricted from posting reviews.' });
+  }
+  const orderId = parsePositiveIntId(req.body?.orderId);
+  const productId = parsePositiveIntId(req.body?.productId);
   const rating = Math.floor(Number(req.body?.rating));
   const comment = sanitizeText(req.body?.comment, 1000);
 
-  if (!Number.isFinite(orderId) || !Number.isFinite(productId)) {
+  if (!orderId || !productId) {
     return res.status(400).json({ error: 'Valid order and product are required.' });
   }
   if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
@@ -841,7 +868,10 @@ buyerRouter.get('/buyer/complaints', requireAuth, requireRole('buyer'), (req: Re
 
 buyerRouter.post('/buyer/complaints', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const buyer = req.authUser!;
-  const orderId = req.body?.orderId ? Number(req.body.orderId) : null;
+  const orderId = req.body?.orderId ? parsePositiveIntId(req.body.orderId) : null;
+  if (req.body?.orderId && !orderId) {
+    return res.status(400).json({ error: 'Invalid order reference.' });
+  }
   const subject = sanitizeText(req.body?.subject, 160);
   const message = sanitizeText(req.body?.message, 1500);
 
@@ -967,13 +997,22 @@ buyerRouter.get('/buyer/messages', requireAuth, requireRole('buyer'), (req: Requ
 
 buyerRouter.post('/buyer/messages', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const buyer = req.authUser!;
-  const sellerId = Number(req.body?.sellerId);
-  const productId = req.body?.productId ? Number(req.body.productId) : null;
-  const orderId = req.body?.orderId ? Number(req.body.orderId) : null;
+  if (buyer.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your account is currently restricted from sending messages.' });
+  }
+  const sellerId = parsePositiveIntId(req.body?.sellerId);
+  const productId = req.body?.productId ? parsePositiveIntId(req.body.productId) : null;
+  const orderId = req.body?.orderId ? parsePositiveIntId(req.body.orderId) : null;
   const message = sanitizeText(req.body?.message, 1200);
 
-  if (!Number.isFinite(sellerId)) {
+  if (!sellerId) {
     return res.status(400).json({ error: 'Valid seller is required.' });
+  }
+  if (req.body?.productId && !productId) {
+    return res.status(400).json({ error: 'Invalid product reference.' });
+  }
+  if (req.body?.orderId && !orderId) {
+    return res.status(400).json({ error: 'Invalid order reference.' });
   }
   if (!message) {
     return res.status(400).json({ error: 'Please write a message before sending.' });
@@ -990,6 +1029,23 @@ buyerRouter.post('/buyer/messages', requireAuth, requireRole('buyer'), (req: Req
 
   if (!seller) {
     return res.status(404).json({ error: 'Seller storefront is not available for messaging.' });
+  }
+
+  if (productId) {
+    const prod = db
+      .prepare(`SELECT id FROM products WHERE id = ? AND seller_id = ? AND published = 1 AND moderated_reason IS NULL`)
+      .get(productId, sellerId);
+    if (!prod) {
+      return res.status(400).json({ error: 'Referenced product does not belong to this seller.' });
+    }
+  }
+  if (orderId) {
+    const ord = db
+      .prepare(`SELECT id FROM orders WHERE id = ? AND buyer_id = ? AND seller_id = ?`)
+      .get(orderId, buyer.id, sellerId);
+    if (!ord) {
+      return res.status(400).json({ error: 'Referenced order does not belong to your account with this seller.' });
+    }
   }
 
   const info = db
@@ -1021,8 +1077,8 @@ buyerRouter.post('/buyer/messages', requireAuth, requireRole('buyer'), (req: Req
 
 buyerRouter.post('/buyer/messages/:sellerId/read', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const buyerId = req.authUser!.id;
-  const sellerId = Number(req.params.sellerId);
-  if (!Number.isFinite(sellerId)) {
+  const sellerId = parsePositiveIntId(req.params.sellerId);
+  if (!sellerId) {
     return res.status(400).json({ error: 'Invalid seller.' });
   }
   db.prepare(

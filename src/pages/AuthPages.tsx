@@ -140,13 +140,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
 
   useEffect(() => {
     const handleOAuthMessage = async (event: MessageEvent) => {
-      const origin = event.origin || '';
-      if (
-        origin !== window.location.origin &&
-        !origin.endsWith('.run.app') &&
-        !origin.endsWith('.netlify.app') &&
-        !origin.includes('localhost')
-      ) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {

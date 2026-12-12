@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db, createNotification, recordActivityLog } from '../db.ts';
-import { escapeHtml, sanitizeText } from '../security.ts';
+import { escapeHtml, isSafePublicUploadPath, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import {
   getAppBaseUrl,
@@ -397,7 +397,7 @@ sellerRouter.post(
     const kind = req.body?.kind === 'storefront' ? 'storefront' : 'business';
     const existingUrl = sanitizeText(req.body?.existingUrl, 300);
 
-    if (kind === 'storefront' && existingUrl && existingUrl.startsWith('/uploads/public/')) {
+    if (kind === 'storefront' && existingUrl && isSafePublicUploadPath(existingUrl)) {
       db.prepare(`UPDATE seller_profiles SET storefront_image = ?, updated_at = datetime('now') WHERE id = ?`).run(
         existingUrl,
         profile.id
@@ -723,6 +723,9 @@ sellerRouter.post(
 
 sellerRouter.post('/products', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
+  if (req.authUser!.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your seller account is currently restricted from adding products.' });
+  }
   const profile = getSellerProfileRow(sellerId);
   if (!profile || profile.application_status !== 'Approved') {
     return res.status(403).json({
@@ -732,7 +735,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
 
   const title = sanitizeText(req.body?.title, 160);
   const description = sanitizeText(req.body?.description, 2000);
-  const categoryId = Number(req.body?.categoryId);
+  const categoryId = parsePositiveIntId(req.body?.categoryId);
   const price = Number(req.body?.price);
   const stock = Math.floor(Number(req.body?.stock));
   const published = req.body?.published === false ? 0 : 1;
@@ -748,7 +751,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
   const images = Array.isArray(req.body?.images)
     ? req.body.images
         .map((img: unknown) => sanitizeText(img, 300))
-        .filter((img: string) => img.startsWith('/uploads/public/'))
+        .filter((img: string) => isSafePublicUploadPath(img))
     : [];
 
   if (!title || !description) {
@@ -793,12 +796,18 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
 
 sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
+  if (req.authUser!.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your seller account is currently restricted from updating products.' });
+  }
   const profile = getSellerProfileRow(sellerId);
   if (!profile || profile.application_status !== 'Approved') {
     return res.status(403).json({ error: 'Only approved sellers can update products.' });
   }
 
-  const productId = Number(req.params.id);
+  const productId = parsePositiveIntId(req.params.id);
+  if (!productId) {
+    return res.status(400).json({ error: 'Invalid product ID.' });
+  }
   const existing = db.prepare(`SELECT * FROM products WHERE id = ? AND seller_id = ?`).get(productId, sellerId) as
     | Record<string, any>
     | undefined;
@@ -808,7 +817,8 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
 
   const title = sanitizeText(req.body?.title, 160) || existing.title;
   const description = sanitizeText(req.body?.description, 2000) || existing.description;
-  const categoryId = req.body?.categoryId ? Number(req.body.categoryId) : existing.category_id;
+  const categoryId =
+    req.body?.categoryId !== undefined ? parsePositiveIntId(req.body.categoryId) : Number(existing.category_id);
   const price = req.body?.price !== undefined ? Number(req.body.price) : Number(existing.price);
   const stock = req.body?.stock !== undefined ? Math.floor(Number(req.body.stock)) : Number(existing.stock);
   const published =
@@ -825,8 +835,16 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   const images = Array.isArray(req.body?.images)
     ? req.body.images
         .map((img: unknown) => sanitizeText(img, 300))
-        .filter((img: string) => img.startsWith('/uploads/public/'))
+        .filter((img: string) => isSafePublicUploadPath(img))
     : JSON.parse(existing.images_json || '[]');
+
+  if (!categoryId) {
+    return res.status(400).json({ error: 'Please select a valid category.' });
+  }
+  const cat = db.prepare(`SELECT id FROM categories WHERE id = ? AND active = 1`).get(categoryId);
+  if (!cat) {
+    return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
+  }
 
   if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(stock) || stock < 0) {
     return res.status(400).json({ error: 'Invalid price or stock value.' });
@@ -857,7 +875,10 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
 
 sellerRouter.delete('/products/:id', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const productId = Number(req.params.id);
+  const productId = parsePositiveIntId(req.params.id);
+  if (!productId) {
+    return res.status(400).json({ error: 'Invalid product ID.' });
+  }
   const hasOrders = db.prepare(`SELECT id FROM order_items WHERE product_id = ? LIMIT 1`).get(productId);
   if (hasOrders) {
     // Preserve order history integrity by unpublishing instead of breaking foreign keys
@@ -994,7 +1015,10 @@ const ALLOWED_ORDER_STATUSES = new Set([
 
 sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const nextStatus = sanitizeText(req.body?.orderStatus, 60);
 
   if (!ALLOWED_ORDER_STATUSES.has(nextStatus)) {
@@ -1012,6 +1036,11 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
 
   if (!order) {
     return res.status(404).json({ error: 'Order not found.' });
+  }
+  if (order.order_status === 'Cancelled' && nextStatus !== 'Cancelled') {
+    return res.status(400).json({
+      error: 'Cancelled orders cannot be reopened because product stock has already been restored.',
+    });
   }
 
   const statusToStage: Record<string, string> = {
@@ -1082,7 +1111,10 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
 
 sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const orderId = Number(req.params.id);
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const trackingStage = sanitizeText(req.body?.trackingStage, 80);
   const trackingLocation = sanitizeText(req.body?.trackingLocation, 140);
   const trackingNote = sanitizeText(req.body?.trackingNote, 400);
@@ -1105,6 +1137,13 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
 
   if (!order) {
     return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  if (order.order_status === 'Cancelled' && requestedStatus && requestedStatus !== 'Cancelled') {
+    return res.status(400).json({ error: 'Cancelled orders cannot change workflow status.' });
+  }
+  if (requestedStatus === 'Cancelled' && order.order_status !== 'Cancelled') {
+    return res.status(400).json({ error: 'Use order status update to cancel an order so stock is restored.' });
   }
 
   const nextOrderStatus = ALLOWED_ORDER_STATUSES.has(requestedStatus)
@@ -1176,9 +1215,16 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
 
 sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Response) => {
   const seller = req.authUser!;
-  const orderId = Number(req.params.orderId);
+  const orderId = parsePositiveIntId(req.params.orderId);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
   const decision = sanitizeText(req.body?.decision, 60);
-  const amountConfirmedRaw = req.body?.amountConfirmed !== undefined ? Number(req.body.amountConfirmed) : null;
+  const hasAmountConfirmed = req.body?.amountConfirmed !== undefined && req.body?.amountConfirmed !== null && req.body?.amountConfirmed !== '';
+  const amountConfirmedRaw = hasAmountConfirmed ? Number(req.body.amountConfirmed) : null;
+  if (hasAmountConfirmed && (!Number.isFinite(amountConfirmedRaw) || (amountConfirmedRaw as number) <= 0 || (amountConfirmedRaw as number) > 10_000_000)) {
+    return res.status(400).json({ error: 'Confirmed amount must be a valid positive number.' });
+  }
   const sellerNotes = sanitizeText(req.body?.sellerNotes, 500);
 
   const decisionMap: Record<string, { status: string; action: string }> = {
@@ -1198,7 +1244,7 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
 
   const row = db
     .prepare(
-      `SELECT p.*, o.buyer_email, o.buyer_name, sp.business_name
+      `SELECT p.*, o.buyer_email, o.buyer_name, o.order_status, sp.business_name
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        JOIN seller_profiles sp ON sp.user_id = p.seller_id
@@ -1208,6 +1254,9 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
 
   if (!row) {
     return res.status(404).json({ error: 'Payment record not found.' });
+  }
+  if (decision === 'confirm' && row.order_status === 'Cancelled') {
+    return res.status(400).json({ error: 'Cannot confirm payment on a cancelled order.' });
   }
 
   const confirmedAmt =
@@ -1276,6 +1325,9 @@ sellerRouter.get('/promotions', (req: Request, res: Response) => {
 
 sellerRouter.post('/promotions', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
+  if (req.authUser!.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your seller account is currently restricted.' });
+  }
   const profile = getSellerProfileRow(sellerId);
   if (!profile || profile.application_status !== 'Approved') {
     return res.status(403).json({ error: 'Only approved sellers can create homepage promotions.' });
@@ -1283,7 +1335,10 @@ sellerRouter.post('/promotions', (req: Request, res: Response) => {
 
   const title = sanitizeText(req.body?.title, 120);
   const description = sanitizeText(req.body?.description, 400);
-  const productId = req.body?.productId ? Number(req.body.productId) : null;
+  const productId = req.body?.productId ? parsePositiveIntId(req.body.productId) : null;
+  if (req.body?.productId && !productId) {
+    return res.status(400).json({ error: 'Invalid featured product selection.' });
+  }
   const submit = Boolean(req.body?.submitForReview);
   const startsAt = sanitizeText(req.body?.startsAt, 40) || null;
   const expiresAt = sanitizeText(req.body?.expiresAt, 40) || null;
@@ -1315,7 +1370,15 @@ sellerRouter.post('/promotions', (req: Request, res: Response) => {
 
 sellerRouter.patch('/promotions/:id', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const id = Number(req.params.id);
+  if (req.authUser!.accountStatus !== 'Active') {
+    return res.status(403).json({ error: 'Your seller account is currently restricted.' });
+  }
+  const profile = getSellerProfileRow(sellerId);
+  if (!profile || profile.application_status !== 'Approved') {
+    return res.status(403).json({ error: 'Only approved sellers can manage homepage promotions.' });
+  }
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const promo = db.prepare(`SELECT * FROM seller_promotions WHERE id = ? AND seller_id = ?`).get(id, sellerId) as
     | Record<string, any>
     | undefined;
@@ -1374,7 +1437,8 @@ sellerRouter.get('/complaints', (req: Request, res: Response) => {
 
 sellerRouter.post('/complaints/:id/respond', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid complaint ID.' });
   const response = sanitizeText(req.body?.response, 1000);
   if (!response) return res.status(400).json({ error: 'Response text is required.' });
 
@@ -1389,7 +1453,8 @@ sellerRouter.post('/complaints/:id/respond', (req: Request, res: Response) => {
 
 sellerRouter.post('/reviews/:id/respond', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid review ID.' });
   const response = sanitizeText(req.body?.response, 800);
   if (!response) return res.status(400).json({ error: 'Reply text is required.' });
 
@@ -1453,16 +1518,59 @@ sellerRouter.get('/messages', (req: Request, res: Response) => {
 
 sellerRouter.post('/messages/:buyerId', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const buyerId = Number(req.params.buyerId);
-  const productId = req.body?.productId ? Number(req.body.productId) : null;
-  const orderId = req.body?.orderId ? Number(req.body.orderId) : null;
+  const buyerId = parsePositiveIntId(req.params.buyerId);
+  const productId = req.body?.productId ? parsePositiveIntId(req.body.productId) : null;
+  const orderId = req.body?.orderId ? parsePositiveIntId(req.body.orderId) : null;
   const message = sanitizeText(req.body?.message, 1200);
 
-  if (!Number.isFinite(buyerId)) {
+  if (!buyerId) {
     return res.status(400).json({ error: 'Valid buyer is required.' });
+  }
+  if (req.body?.productId && !productId) {
+    return res.status(400).json({ error: 'Invalid product reference.' });
+  }
+  if (req.body?.orderId && !orderId) {
+    return res.status(400).json({ error: 'Invalid order reference.' });
   }
   if (!message) {
     return res.status(400).json({ error: 'Please write a reply message.' });
+  }
+
+  const buyerRow = db
+    .prepare(`SELECT id FROM users WHERE id = ? AND role = 'buyer' AND account_status != 'Suspended'`)
+    .get(buyerId);
+  if (!buyerRow) {
+    return res.status(404).json({ error: 'Buyer account not found.' });
+  }
+
+  const hasPriorInteraction =
+    db
+      .prepare(`SELECT id FROM seller_messages WHERE buyer_id = ? AND seller_id = ? LIMIT 1`)
+      .get(buyerId, sellerId) ||
+    db
+      .prepare(`SELECT id FROM orders WHERE buyer_id = ? AND seller_id = ? LIMIT 1`)
+      .get(buyerId, sellerId);
+  if (!hasPriorInteraction) {
+    return res.status(403).json({
+      error: 'You can only reply to buyers who have placed an order or started a conversation with your store.',
+    });
+  }
+
+  if (productId) {
+    const ownedProd = db
+      .prepare(`SELECT id FROM products WHERE id = ? AND seller_id = ?`)
+      .get(productId, sellerId);
+    if (!ownedProd) {
+      return res.status(400).json({ error: 'Referenced product does not belong to your store.' });
+    }
+  }
+  if (orderId) {
+    const ownedOrd = db
+      .prepare(`SELECT id FROM orders WHERE id = ? AND buyer_id = ? AND seller_id = ?`)
+      .get(orderId, buyerId, sellerId);
+    if (!ownedOrd) {
+      return res.status(400).json({ error: 'Referenced order does not match this buyer and your store.' });
+    }
   }
 
   const profile = getSellerProfileRow(sellerId);
@@ -1496,8 +1604,8 @@ sellerRouter.post('/messages/:buyerId', (req: Request, res: Response) => {
 
 sellerRouter.post('/messages/:buyerId/read', (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
-  const buyerId = Number(req.params.buyerId);
-  if (!Number.isFinite(buyerId)) {
+  const buyerId = parsePositiveIntId(req.params.buyerId);
+  if (!buyerId) {
     return res.status(400).json({ error: 'Invalid buyer.' });
   }
   db.prepare(

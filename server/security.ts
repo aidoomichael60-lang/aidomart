@@ -31,15 +31,43 @@ export function getSessionSecret(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
     return process.env.SESSION_SECRET;
   }
-  if (process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-    const seed =
-      process.env.SITE_ID ||
-      process.env.URL ||
-      process.env.GOOGLE_CLIENT_SECRET ||
-      'aidomart-netlify-fallback-seed';
-    return crypto.createHash('sha256').update(`aidomart:${seed}`).digest('hex');
+  if (process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_CLIENT_SECRET.length >= 16) {
+    return crypto
+      .createHmac('sha256', process.env.GOOGLE_CLIENT_SECRET)
+      .update('aidoomart:session-key-v1')
+      .digest('hex');
   }
   return resolveLocalPersistentSecret();
+}
+
+export function safeTimingEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+export function parsePositiveIntId(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d{1,12}$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function isSafeUploadFilename(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}$/.test(raw) && !raw.includes('..');
+}
+
+export function isSafePublicUploadPath(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  if (!raw.startsWith('/uploads/public/')) return false;
+  const filename = raw.slice('/uploads/public/'.length);
+  return isSafeUploadFilename(filename);
 }
 
 export function hashPassword(password: string): string {
@@ -214,27 +242,48 @@ export function createRateLimiter(options: {
 }) {
   const buckets = new Map<string, RateBucket>();
 
-  return (req: Request, res: Response, next: NextFunction) => {
-    const now = Date.now();
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const emailPart =
-      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const key = `${options.prefix}:${ip}:${emailPart}`;
-
+  function consumeBucket(key: string, max: number, now: number): number | null {
     const existing = buckets.get(key);
     if (!existing || existing.resetAt <= now) {
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });
-      return next();
+      return null;
+    }
+    if (existing.count >= max) {
+      return Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    }
+    existing.count += 1;
+    return null;
+  }
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    if (buckets.size > 1000) {
+      for (const [k, v] of buckets.entries()) {
+        if (v.resetAt <= now) buckets.delete(k);
+      }
     }
 
-    if (existing.count >= options.maxAttempts) {
-      const retrySec = Math.ceil((existing.resetAt - now) / 1000);
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const emailPart =
+      typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
+
+    // Enforce both an IP+account limit and an IP-wide limit so rotating target emails cannot bypass throttling
+    const ipCap = Math.max(options.maxAttempts * 3, options.maxAttempts + 10);
+    const ipWait = consumeBucket(`${options.prefix}:ip:${ip}`, ipCap, now);
+    if (ipWait !== null) {
       return res.status(429).json({
-        error: `Too many requests. Please wait ${retrySec} seconds before trying again.`,
+        error: `Too many requests. Please wait ${ipWait} seconds before trying again.`,
       });
     }
 
-    existing.count += 1;
+    const scopedKey = `${options.prefix}:${ip}:${emailPart}`;
+    const scopedWait = consumeBucket(scopedKey, options.maxAttempts, now);
+    if (scopedWait !== null) {
+      return res.status(429).json({
+        error: `Too many requests. Please wait ${scopedWait} seconds before trying again.`,
+      });
+    }
+
     return next();
   };
 }

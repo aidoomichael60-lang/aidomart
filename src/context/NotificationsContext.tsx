@@ -67,6 +67,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
 
   const playedIdsRef = useRef<Set<number>>(loadPlayedIds());
   const initialLoadRef = useRef(true);
+  const inFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
@@ -200,6 +201,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       initialLoadRef.current = true;
       return;
     }
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const data = await apiRequest<{
         notifications: AppNotification[];
@@ -251,6 +254,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       initialLoadRef.current = false;
     } catch {
       // ignore transient poll errors
+    } finally {
+      inFlightRef.current = false;
     }
   }, [user, playSoundOnce, showDesktopPopup]);
 
@@ -258,7 +263,11 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     initialLoadRef.current = true;
     refreshNotifications();
     if (!user) return;
-    const timer = window.setInterval(refreshNotifications, 4000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshNotifications();
+      }
+    }, 12000);
     const onFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         refreshNotifications();

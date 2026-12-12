@@ -3,9 +3,10 @@ import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { db, createNotification, recordActivityLog } from '../db.ts';
-import { escapeHtml, sanitizeText } from '../security.ts';
+import { escapeHtml, isSafeUploadFilename, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { sendTransactionalEmail } from '../email.ts';
 import {
+  ALLOWED_DOC_MIME,
   getAppBaseUrl,
   getPlatformSetting,
   PRIVATE_UPLOAD_DIR,
@@ -305,8 +306,8 @@ adminRouter.get('/sellers', (_req: Request, res: Response) => {
 });
 
 adminRouter.get('/documents/:docId', (req: Request, res: Response) => {
-  const docId = Number(req.params.docId);
-  if (!Number.isFinite(docId)) return res.status(400).json({ error: 'Invalid document ID.' });
+  const docId = parsePositiveIntId(req.params.docId);
+  if (!docId) return res.status(400).json({ error: 'Invalid document ID.' });
 
   const doc = db
     .prepare(`SELECT original_name, stored_path, mime_type FROM seller_documents WHERE id = ?`)
@@ -314,21 +315,35 @@ adminRouter.get('/documents/:docId', (req: Request, res: Response) => {
 
   if (!doc) return res.status(404).json({ error: 'Document not found.' });
 
-  const safeName = path.basename(doc.stored_path);
-  const fullPath = path.join(PRIVATE_UPLOAD_DIR, safeName);
+  const safeName = path.basename(doc.stored_path || '');
+  if (!isSafeUploadFilename(safeName)) {
+    return res.status(400).json({ error: 'Invalid stored document reference.' });
+  }
+  const baseDir = path.resolve(PRIVATE_UPLOAD_DIR);
+  const fullPath = path.resolve(baseDir, safeName);
+  if (!fullPath.startsWith(baseDir + path.sep)) {
+    return res.status(403).json({ error: 'Invalid document path.' });
+  }
   if (!fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'Stored file missing on disk.' });
   }
 
-  res.setHeader('Content-Type', doc.mime_type);
-  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  const safeMime = ALLOWED_DOC_MIME.has((doc.mime_type || '').toLowerCase())
+    ? doc.mime_type.toLowerCase()
+    : 'application/octet-stream';
+  const cleanDispositionName = safeName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', 'sandbox');
+  res.setHeader('Content-Disposition', `inline; filename="${cleanDispositionName}"`);
   return res.sendFile(fullPath);
 });
 
 adminRouter.post('/sellers/:profileId/review', async (req: Request, res: Response) => {
   const admin = req.authUser!;
-  const profileId = Number(req.params.profileId);
-  if (!Number.isFinite(profileId) || profileId <= 0) {
+  const profileId = parsePositiveIntId(req.params.profileId);
+  if (!profileId) {
     return res.status(400).json({ error: 'Invalid seller profile ID.' });
   }
 
@@ -462,7 +477,10 @@ adminRouter.get('/users', (_req: Request, res: Response) => {
 });
 
 adminRouter.patch('/users/:id/status', (req: Request, res: Response) => {
-  const targetId = Number(req.params.id);
+  const targetId = parsePositiveIntId(req.params.id);
+  if (!targetId) {
+    return res.status(400).json({ error: 'Invalid user ID.' });
+  }
   const accountStatus = sanitizeText(req.body?.accountStatus, 30);
   if (!['Active', 'Restricted', 'Suspended'].includes(accountStatus)) {
     return res.status(400).json({ error: 'Invalid account status.' });
@@ -471,7 +489,10 @@ adminRouter.patch('/users/:id/status', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'You cannot restrict or suspend your own administrator account.' });
   }
 
-  db.prepare(`UPDATE users SET account_status = ? WHERE id = ?`).run(accountStatus, targetId);
+  const upd = db.prepare(`UPDATE users SET account_status = ? WHERE id = ?`).run(accountStatus, targetId);
+  if (upd.changes === 0) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
   if (accountStatus === 'Suspended') {
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetId);
   }
@@ -494,18 +515,22 @@ adminRouter.get('/products', (_req: Request, res: Response) => {
 });
 
 adminRouter.patch('/products/:id/moderate', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
   const moderatedReason = sanitizeText(req.body?.moderatedReason, 300);
   const clearModeration = Boolean(req.body?.clearModeration);
 
   if (clearModeration) {
-    db.prepare(`UPDATE products SET moderated_reason = NULL, updated_at = datetime('now') WHERE id = ?`).run(id);
+    const upd = db
+      .prepare(`UPDATE products SET moderated_reason = NULL, updated_at = datetime('now') WHERE id = ?`)
+      .run(id);
+    if (upd.changes === 0) return res.status(404).json({ error: 'Product not found.' });
     return res.json({ message: 'Product moderation cleared.' });
   }
-  db.prepare(`UPDATE products SET moderated_reason = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    moderatedReason || 'Removed by administrator moderation.',
-    id
-  );
+  const upd = db
+    .prepare(`UPDATE products SET moderated_reason = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(moderatedReason || 'Removed by administrator moderation.', id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Product not found.' });
   return res.json({ message: 'Product hidden from public marketplace.' });
 });
 
@@ -532,9 +557,11 @@ adminRouter.post('/categories', (req: Request, res: Response) => {
 });
 
 adminRouter.patch('/categories/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid category ID.' });
   const active = req.body?.active ? 1 : 0;
-  db.prepare(`UPDATE categories SET active = ? WHERE id = ?`).run(active, id);
+  const upd = db.prepare(`UPDATE categories SET active = ? WHERE id = ?`).run(active, id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Category not found.' });
   return res.json({ message: 'Category updated.' });
 });
 
@@ -552,15 +579,19 @@ adminRouter.get('/promotions', (_req: Request, res: Response) => {
 });
 
 adminRouter.patch('/promotions/:id/review', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid promotion ID.' });
   const status = sanitizeText(req.body?.status, 30);
   const adminNote = sanitizeText(req.body?.adminNote, 400);
   if (!['Published', 'Rejected', 'Unpublished'].includes(status)) {
     return res.status(400).json({ error: 'Invalid promotion status.' });
   }
-  db.prepare(
-    `UPDATE seller_promotions SET status = ?, admin_note = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(status, adminNote || null, id);
+  const upd = db
+    .prepare(
+      `UPDATE seller_promotions SET status = ?, admin_note = ?, updated_at = datetime('now') WHERE id = ?`
+    )
+    .run(status, adminNote || null, id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Promotion not found.' });
   return res.json({ message: `Promotion updated to ${status}.` });
 });
 
@@ -607,14 +638,18 @@ adminRouter.get('/complaints', (_req: Request, res: Response) => {
 });
 
 adminRouter.patch('/complaints/:id', (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid complaint ID.' });
   const status = sanitizeText(req.body?.status, 30);
   const adminNotes = sanitizeText(req.body?.adminNotes, 1000);
   if (!['Open', 'Under Review', 'Resolved', 'Closed'].includes(status)) {
     return res.status(400).json({ error: 'Invalid complaint status.' });
   }
-  db.prepare(
-    `UPDATE complaints SET status = ?, admin_notes = ?, updated_at = datetime('now') WHERE id = ?`
-  ).run(status, adminNotes || null, id);
+  const upd = db
+    .prepare(
+      `UPDATE complaints SET status = ?, admin_notes = ?, updated_at = datetime('now') WHERE id = ?`
+    )
+    .run(status, adminNotes || null, id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Complaint not found.' });
   return res.json({ message: 'Complaint record updated.' });
 });

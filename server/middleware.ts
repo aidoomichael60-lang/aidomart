@@ -4,7 +4,7 @@ import path from 'node:path';
 import multer from 'multer';
 import crypto from 'node:crypto';
 import { db, IS_SERVERLESS } from './db.ts';
-import { parseCookies, verifySessionCookie } from './security.ts';
+import { parseCookies, safeTimingEqual, verifySessionCookie } from './security.ts';
 
 export interface AuthenticatedUser {
   id: number;
@@ -49,7 +49,7 @@ const ALLOWED_IMAGE_MIME = new Set([
   'image/avif',
 ]);
 
-const ALLOWED_DOC_MIME = new Set([
+export const ALLOWED_DOC_MIME = new Set([
   'image/jpeg',
   'image/jpg',
   'image/pjpeg',
@@ -169,6 +169,15 @@ export function saveBase64Files(
       throw err;
     }
 
+    const maxEncodedLen = Math.ceil(options.maxFileBytes * 1.4) + 64;
+    if (base64Body.length > maxEncodedLen) {
+      const err = new Error('Uploaded file is too large. Please upload a smaller image or document.') as Error & {
+        status?: number;
+      };
+      err.status = 400;
+      throw err;
+    }
+
     const buf = Buffer.from(base64Body, 'base64');
     if (buf.length === 0) {
       continue;
@@ -237,6 +246,13 @@ export function attachSession(req: Request, _res: Response, next: NextFunction) 
 
   const expiresMs = row?.expires_at ? Date.parse(row.expires_at) : 0;
   if (!row || !Number.isFinite(expiresMs) || expiresMs <= Date.now() || row.account_status === 'Suspended') {
+    if (row && (!Number.isFinite(expiresMs) || expiresMs <= Date.now() || row.account_status === 'Suspended')) {
+      try {
+        db.prepare(`DELETE FROM sessions WHERE id = ?`).run(row.session_id);
+      } catch {
+        // ignore cleanup error
+      }
+    }
     req.authUser = null;
     req.sessionId = null;
     req.csrfToken = null;
@@ -304,7 +320,7 @@ export function requireCsrf(req: Request, res: Response, next: NextFunction) {
   if (CSRF_EXEMPT_AUTH_PATHS.has(req.path)) return next();
   if (!req.authUser || !req.csrfToken) return next();
   const headerToken = req.headers['x-csrf-token'];
-  if (typeof headerToken !== 'string' || headerToken !== req.csrfToken) {
+  if (typeof headerToken !== 'string' || !safeTimingEqual(headerToken, req.csrfToken)) {
     return res.status(403).json({ error: 'Invalid or missing security token. Please refresh and try again.' });
   }
   return next();

@@ -9,6 +9,7 @@ import {
   hashPassword,
   hashToken,
   parseCookies,
+  safeTimingEqual,
   sanitizeText,
   signOAuthState,
   signSessionCookie,
@@ -413,8 +414,8 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
     db.prepare(
-      `INSERT INTO verification_tokens (user_id, purpose, token_hash, expires_at)
-       VALUES (?, 'email_verify', ?, ?)`
+      `INSERT INTO verification_tokens (user_id, purpose, token_hash, max_attempts, expires_at)
+       VALUES (?, 'email_verify', ?, 5, ?)`
     ).run(userId, tokenHash, expiresAt);
 
     const baseUrl = getAppBaseUrl(req);
@@ -559,12 +560,21 @@ authRouter.post('/verify-email', verifyLimiter, (req: Request, res: Response) =>
     return res.status(400).json({ error: 'This verification code has expired. Please request a new code.' });
   }
   if (tokenRow.attempts >= tokenRow.max_attempts) {
+    db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE id = ?`).run(tokenRow.id);
     return res.status(429).json({ error: 'Maximum verification attempts exceeded. Please request a new code.' });
   }
 
   const suppliedHash = hashToken(`${email}:${code}`);
-  if (suppliedHash !== tokenRow.token_hash) {
-    db.prepare(`UPDATE verification_tokens SET attempts = attempts + 1 WHERE id = ?`).run(tokenRow.id);
+  if (!safeTimingEqual(suppliedHash, tokenRow.token_hash)) {
+    const nextAttempts = tokenRow.attempts + 1;
+    if (nextAttempts >= tokenRow.max_attempts) {
+      db.prepare(`UPDATE verification_tokens SET attempts = ?, used_at = datetime('now') WHERE id = ?`).run(
+        nextAttempts,
+        tokenRow.id
+      );
+      return res.status(429).json({ error: 'Maximum verification attempts exceeded. Please request a new code.' });
+    }
+    db.prepare(`UPDATE verification_tokens SET attempts = ? WHERE id = ?`).run(nextAttempts, tokenRow.id);
     return res.status(400).json({ error: 'Incorrect verification code.' });
   }
 
@@ -607,11 +617,9 @@ authRouter.post('/resend-verification', authLimiter, async (req: Request, res: R
   const tokenHash = hashToken(`${email}:${rawCode}`);
   const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-  db.prepare(`INSERT INTO verification_tokens (user_id, purpose, token_hash, expires_at) VALUES (?, 'email_verify', ?, ?)`).run(
-    user.id,
-    tokenHash,
-    expiresAt
-  );
+  db.prepare(
+    `INSERT INTO verification_tokens (user_id, purpose, token_hash, max_attempts, expires_at) VALUES (?, 'email_verify', ?, 5, ?)`
+  ).run(user.id, tokenHash, expiresAt);
 
   const baseUrl = getAppBaseUrl(req);
   const verifyUrl = `${baseUrl}/verify-email?email=${encodeURIComponent(email)}&code=${encodeURIComponent(rawCode)}`;
@@ -871,8 +879,16 @@ authRouter.post('/verify-login-code', verifyLimiter, async (req: Request, res: R
   }
 
   const suppliedHash = hashToken(`${user.email}:${code}`);
-  if (suppliedHash !== tokenRow.token_hash) {
-    db.prepare(`UPDATE verification_tokens SET attempts = attempts + 1 WHERE id = ?`).run(tokenRow.id);
+  if (!safeTimingEqual(suppliedHash, tokenRow.token_hash)) {
+    const nextAttempts = tokenRow.attempts + 1;
+    if (nextAttempts >= tokenRow.max_attempts) {
+      db.prepare(`UPDATE verification_tokens SET attempts = ?, used_at = datetime('now') WHERE id = ?`).run(
+        nextAttempts,
+        tokenRow.id
+      );
+      return res.status(429).json({ error: 'Too many failed verification attempts. Please sign in again.' });
+    }
+    db.prepare(`UPDATE verification_tokens SET attempts = ? WHERE id = ?`).run(nextAttempts, tokenRow.id);
     return res.status(400).json({ error: 'Incorrect verification code.' });
   }
 
@@ -1076,6 +1092,10 @@ authRouter.post('/reset-password', authLimiter, (req: Request, res: Response) =>
   const newHash = hashPassword(newPassword);
   db.transaction(() => {
     db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE id = ?`).run(tokenRow.id);
+    db.prepare(
+      `UPDATE verification_tokens SET used_at = datetime('now')
+       WHERE user_id = ? AND purpose IN ('login_otp', 'password_reset') AND used_at IS NULL`
+    ).run(user.id);
     db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, user.id);
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(user.id);
   })();
@@ -1158,7 +1178,7 @@ function renderOAuthPopupResultHtml(params: {
     (function () {
       var msg = ${payload};
       if (window.opener && !window.opener.closed) {
-        window.opener.postMessage(msg, '*');
+        window.opener.postMessage(msg, window.location.origin);
         setTimeout(function () { window.close(); }, 150);
       } else {
         window.location.href = ${JSON.stringify(fallbackPath)};

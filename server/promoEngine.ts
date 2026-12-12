@@ -167,9 +167,12 @@ export function evaluateCartPromotions(params: {
   for (const code of promoCodes) {
     const promo = db
       .prepare(
-        `SELECT pc.*, sp.business_name AS seller_business_name
+        `SELECT pc.*, sp.business_name AS seller_business_name,
+                sp.application_status AS seller_application_status,
+                u.account_status AS seller_account_status
          FROM promo_codes pc
          LEFT JOIN seller_profiles sp ON sp.user_id = COALESCE(pc.seller_id, pc.created_by_user_id)
+         LEFT JOIN users u ON u.id = COALESCE(pc.seller_id, pc.created_by_user_id)
          WHERE UPPER(pc.code) = ?`
       )
       .get(code) as Record<string, any> | undefined;
@@ -198,6 +201,9 @@ export function evaluateCartPromotions(params: {
     const promoSellerId = Number(promo.seller_id || promo.created_by_user_id);
     if (!Number.isFinite(promoSellerId) || promoSellerId <= 0) {
       throw new Error(`Promotional code "${promo.code}" is not configured for a valid seller.`);
+    }
+    if (promo.seller_application_status !== 'Approved' || promo.seller_account_status !== 'Active') {
+      throw new Error(`Promotional code "${promo.code}" is not currently active.`);
     }
 
     const appliesTo = promo.applies_to === 'selected' ? 'selected' : 'all';
