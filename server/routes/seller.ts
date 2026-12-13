@@ -1,7 +1,13 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db, createNotification, recordActivityLog } from '../db.ts';
-import { escapeHtml, isSafePublicUploadPath, parsePositiveIntId, sanitizeText } from '../security.ts';
+import {
+  escapeHtml,
+  isSafePublicUploadPath,
+  parsePositiveIntId,
+  safeTimingEqual,
+  sanitizeText,
+} from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import {
   getAppBaseUrl,
@@ -14,6 +20,15 @@ import {
   requireRole,
   saveBase64Files,
 } from '../middleware.ts';
+import {
+  createRefund,
+  generateDeliveryPin,
+  isPaystackConfigured,
+  PLATFORM_FEE_PERCENT,
+  resolveBankAccount,
+  SELLER_AGREEMENT_VERSION,
+  upsertSellerSubaccount,
+} from '../paystack.ts';
 
 export const sellerRouter = Router();
 
@@ -66,6 +81,17 @@ function formatSellerProfile(profile: Record<string, any>) {
       bankBranch: profile.bank_branch || '',
       bankInstructions: profile.bank_instructions || '',
     },
+    paystackSubaccountCode: profile.paystack_subaccount_code || '',
+    paystackSettlementBankCode: profile.paystack_settlement_bank_code || '',
+    paystackSettlementAccountNumber: profile.paystack_settlement_account_number || '',
+    paystackAccountName: profile.paystack_account_name || '',
+    paystackSettlementType: profile.paystack_settlement_type || '',
+    paystackVerified: Boolean(profile.paystack_verified),
+    paystackLastSyncedAt: profile.paystack_last_synced_at || null,
+    paystackError: profile.paystack_error || null,
+    agreementAccepted: Boolean(profile.agreement_accepted),
+    agreementVersion: profile.agreement_version || '',
+    agreementAcceptedAt: profile.agreement_accepted_at || null,
     createdAt: profile.created_at,
     updatedAt: profile.updated_at,
   };
@@ -108,9 +134,15 @@ sellerRouter.get('/dashboard', (req: Request, res: Response) => {
         (SELECT COUNT(*) FROM orders WHERE seller_id = ?) AS totalOrders,
         (SELECT COUNT(*) FROM orders WHERE seller_id = ? AND order_status = 'Pending Seller Confirmation') AS pendingOrders,
         (SELECT COUNT(*) FROM payments WHERE seller_id = ? AND status = 'Payment Reported — Awaiting Seller Verification') AS pendingPaymentVerifications,
-        (SELECT COALESCE(SUM(amount_confirmed), 0) FROM payments WHERE seller_id = ? AND status = 'Payment Confirmed') AS confirmedSalesTotal`
+        (SELECT COALESCE(SUM(amount_confirmed), 0) FROM payments WHERE seller_id = ? AND status = 'Payment Confirmed') AS confirmedSalesTotal,
+        (SELECT COALESCE(SUM(CASE WHEN seller_payout_amount > 0 THEN seller_payout_amount ELSE COALESCE(amount_confirmed, 0) * 0.9 END), 0) FROM payments WHERE seller_id = ? AND status = 'Payment Confirmed') AS sellerNetSalesTotal,
+        (SELECT COALESCE(SUM(platform_fee_amount), 0) FROM payments WHERE seller_id = ? AND status = 'Payment Confirmed') AS platformFeeTotal,
+        (SELECT COUNT(*) FROM refund_requests WHERE seller_id = ? AND stage IN ('Requested', 'Under Seller Review')) AS pendingRefundRequests`
     )
-    .get(sellerId, sellerId, sellerId, sellerId, sellerId, sellerId) as Record<string, number>;
+    .get(sellerId, sellerId, sellerId, sellerId, sellerId, sellerId, sellerId, sellerId, sellerId) as Record<
+    string,
+    number
+  >;
 
   const ordersByStatus = db
     .prepare(
@@ -121,50 +153,74 @@ sellerRouter.get('/dashboard', (req: Request, res: Response) => {
     .all(sellerId);
 
   return res.json({
-    profile: {
-      id: profile.id,
-      userId: profile.user_id,
-      legalName: profile.legal_name,
-      businessName: profile.business_name,
-      email: profile.email,
-      phone: profile.phone,
-      description: profile.description,
-      categories: JSON.parse(profile.categories_json || '[]'),
-      physicalAddress: profile.physical_address,
-      locationCity: profile.location_city,
-      deliveryPickupNotes: profile.delivery_pickup_notes,
-      storefrontImage: profile.storefront_image,
-      businessPhotos: JSON.parse(profile.business_photos_json || '[]'),
-      applicationStatus: profile.application_status,
-      verifiedBadge: Boolean(profile.verified_badge),
-      adminFeedback: profile.admin_feedback,
-      physicalInspectionConducted: Boolean(profile.physical_inspection_conducted),
-      physicalInspectionDate: profile.physical_inspection_date,
-      physicalInspectionNotes: profile.physical_inspection_notes,
-      reviewedByName: profile.reviewed_by_name,
-      reviewedAt: profile.reviewed_at,
-      paymentSettings: {
-        momoEnabled: Boolean(profile.momo_enabled),
-        momoProvider: profile.momo_provider || '',
-        momoAccountName: profile.momo_account_name || '',
-        momoNumber: profile.momo_number || '',
-        momoInstructions: profile.momo_instructions || '',
-        bankEnabled: Boolean(profile.bank_enabled),
-        bankName: profile.bank_name || '',
-        bankAccountName: profile.bank_account_name || '',
-        bankAccountNumber: profile.bank_account_number || '',
-        bankBranch: profile.bank_branch || '',
-        bankInstructions: profile.bank_instructions || '',
-      },
-      createdAt: profile.created_at,
-      updatedAt: profile.updated_at,
-    },
+    profile: formatSellerProfile(profile),
     documents,
     auditLogs,
     analytics: {
       ...stats,
       ordersByStatus,
     },
+  });
+});
+
+sellerRouter.post('/agreement/accept', (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const profile = getSellerProfileRow(sellerId);
+  if (!profile) {
+    return res.status(404).json({ error: 'Seller profile not found.' });
+  }
+  if (req.body?.accepted !== true) {
+    return res.status(400).json({
+      error: 'Please check the box confirming you accept the AIDOOMART Seller Platform Agreement.',
+    });
+  }
+
+  const clientIp = sanitizeText(
+    (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || req.socket.remoteAddress || '',
+    80
+  );
+  const acceptedAt = new Date().toISOString();
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE seller_profiles
+       SET agreement_accepted = 1,
+           agreement_version = ?,
+           agreement_accepted_at = ?,
+           agreement_accepted_ip = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(SELLER_AGREEMENT_VERSION, acceptedAt, clientIp, profile.id);
+
+    db.prepare(
+      `INSERT INTO seller_audit_logs (
+        seller_profile_id, actor_user_id, action, previous_status, new_status,
+        verified_badge_state, physical_inspection_conducted, notes
+      ) VALUES (?, ?, 'Seller Agreement Accepted', ?, ?, ?, ?, ?)`
+    ).run(
+      profile.id,
+      sellerId,
+      profile.application_status,
+      profile.application_status,
+      profile.verified_badge,
+      profile.physical_inspection_conducted,
+      `Accepted Seller Platform Agreement v${SELLER_AGREEMENT_VERSION} (10% flat platform commission & refund policy) from IP ${clientIp || 'unknown'}.`
+    );
+
+    recordActivityLog({
+      actorUserId: sellerId,
+      actorEmail: profile.email,
+      actorRole: 'seller',
+      eventType: 'seller_agreement_accepted',
+      summary: `${profile.business_name} accepted AIDOOMART Seller Platform Agreement v${SELLER_AGREEMENT_VERSION}`,
+      details: `IP: ${clientIp || 'unknown'}`,
+    });
+  })();
+
+  const refreshed = getSellerProfileRow(sellerId);
+  return res.json({
+    message: 'Seller Platform Agreement accepted and recorded.',
+    profile: refreshed ? formatSellerProfile(refreshed) : null,
   });
 });
 
@@ -186,6 +242,7 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
     ? req.body.categories.map((c: unknown) => sanitizeText(c, 60)).filter(Boolean)
     : JSON.parse(profile.categories_json || '[]');
   const submitForReview = Boolean(req.body?.submitForReview);
+  const acceptAgreementNow = Boolean(req.body?.agreementAccepted);
 
   let newStatus = profile.application_status;
   if (submitForReview) {
@@ -201,17 +258,37 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
         error: `Please complete these required fields before submitting for approval: ${missing.join(', ')}.`,
       });
     }
+    if (!profile.agreement_accepted && !acceptAgreementNow) {
+      return res.status(400).json({
+        error: 'Please accept the AIDOOMART Seller Platform Agreement before submitting for Admin approval.',
+      });
+    }
     if (['Draft', 'Additional Information Required', 'Rejected'].includes(profile.application_status)) {
       newStatus = 'Pending Review';
     }
   }
+
+  const clientIp = sanitizeText(
+    (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || req.socket.remoteAddress || '',
+    80
+  );
+  const nextAgreementAccepted = profile.agreement_accepted || acceptAgreementNow ? 1 : 0;
+  const nextAgreementVersion = nextAgreementAccepted
+    ? profile.agreement_version || SELLER_AGREEMENT_VERSION
+    : '';
+  const nextAgreementAcceptedAt = nextAgreementAccepted
+    ? profile.agreement_accepted_at || new Date().toISOString()
+    : null;
+  const nextAgreementIp = nextAgreementAccepted ? profile.agreement_accepted_ip || clientIp : '';
 
   db.transaction(() => {
     db.prepare(
       `UPDATE seller_profiles
        SET legal_name = ?, business_name = ?, phone = ?, description = ?,
            categories_json = ?, physical_address = ?, location_city = ?,
-           delivery_pickup_notes = ?, application_status = ?, updated_at = datetime('now')
+           delivery_pickup_notes = ?, application_status = ?,
+           agreement_accepted = ?, agreement_version = ?, agreement_accepted_at = ?, agreement_accepted_ip = ?,
+           updated_at = datetime('now')
        WHERE id = ?`
     ).run(
       legalName,
@@ -223,6 +300,10 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
       locationCity,
       deliveryPickupNotes,
       newStatus,
+      nextAgreementAccepted,
+      nextAgreementVersion,
+      nextAgreementAcceptedAt,
+      nextAgreementIp,
       profile.id
     );
 
@@ -597,7 +678,7 @@ sellerRouter.put('/profile', (req: Request, res: Response) => {
   });
 });
 
-sellerRouter.put('/payment-settings', (req: Request, res: Response) => {
+sellerRouter.put('/payment-settings', async (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
   const profile = getSellerProfileRow(sellerId);
   if (!profile) return res.status(404).json({ error: 'Seller profile not found.' });
@@ -614,6 +695,11 @@ sellerRouter.put('/payment-settings', (req: Request, res: Response) => {
   const bankAccountNumber = sanitizeText(req.body?.bankAccountNumber, 60);
   const bankBranch = sanitizeText(req.body?.bankBranch, 120);
   const bankInstructions = sanitizeText(req.body?.bankInstructions, 500);
+
+  const paystackSettlementBankCode = sanitizeText(req.body?.paystackSettlementBankCode, 40);
+  const paystackSettlementAccountNumber = sanitizeText(req.body?.paystackSettlementAccountNumber, 30);
+  const paystackSettlementType = sanitizeText(req.body?.paystackSettlementType, 30);
+  let paystackAccountName = sanitizeText(req.body?.paystackAccountName, 140);
 
   if (momoEnabled && (!momoProvider || !momoAccountName || !momoNumber)) {
     return res.status(400).json({ error: 'Please complete all Mobile Money provider, account name, and number fields.' });
@@ -643,22 +729,188 @@ sellerRouter.put('/payment-settings', (req: Request, res: Response) => {
     profile.id
   );
 
+  // If seller also supplied Paystack settlement credentials, sync Paystack subaccount immediately
+  if (paystackSettlementBankCode && paystackSettlementAccountNumber) {
+    if (!profile.agreement_accepted) {
+      return res.status(400).json({
+        error: 'Please accept the AIDOOMART Seller Platform Agreement before linking your automated payout account.',
+      });
+    }
+    if (!isPaystackConfigured()) {
+      return res.status(503).json({
+        error: 'Manual details saved, but automated payout linking is not configured on the server yet.',
+      });
+    }
+    try {
+      const resolved = await resolveBankAccount(paystackSettlementAccountNumber, paystackSettlementBankCode);
+      paystackAccountName = resolved.accountName || paystackAccountName;
+
+      const sub = await upsertSellerSubaccount({
+        existingSubaccountCode: profile.paystack_subaccount_code,
+        businessName: profile.business_name,
+        settlementBankCode: paystackSettlementBankCode,
+        accountNumber: paystackSettlementAccountNumber,
+        primaryContactEmail: profile.email,
+        primaryContactName: profile.legal_name,
+        primaryContactPhone: profile.phone,
+      });
+
+      db.prepare(
+        `UPDATE seller_profiles
+         SET paystack_subaccount_code = ?,
+             paystack_subaccount_id = ?,
+             paystack_settlement_bank_code = ?,
+             paystack_settlement_account_number = ?,
+             paystack_account_name = ?,
+             paystack_settlement_type = ?,
+             paystack_verified = 1,
+             paystack_last_synced_at = datetime('now'),
+             paystack_error = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        sub.subaccountCode,
+        sub.id || null,
+        paystackSettlementBankCode,
+        paystackSettlementAccountNumber,
+        paystackAccountName,
+        paystackSettlementType || 'mobile_money',
+        profile.id
+      );
+    } catch (err: any) {
+      const errMsg = err?.message || 'Unable to sync automated payout account.';
+      db.prepare(`UPDATE seller_profiles SET paystack_error = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        errMsg.slice(0, 400),
+        profile.id
+      );
+      return res.status(400).json({ error: errMsg });
+    }
+  }
+
   recordActivityLog({
     actorUserId: sellerId,
     actorEmail: profile.email,
     actorRole: 'seller',
     eventType: 'seller_payment_settings_updated',
-    summary: `${profile.business_name} updated payment receiving settings`,
-    details: [momoEnabled ? `MoMo: ${momoProvider}` : '', bankEnabled ? `Bank: ${bankName}` : '']
+    summary: `${profile.business_name} updated payment receiving & settlement settings`,
+    details: [
+      paystackSettlementBankCode ? `Settlement BankCode: ${paystackSettlementBankCode}` : '',
+      momoEnabled ? `MoMo: ${momoProvider}` : '',
+      bankEnabled ? `Bank: ${bankName}` : '',
+    ]
       .filter(Boolean)
       .join(' · '),
   });
 
   const refreshed = getSellerProfileRow(sellerId);
   return res.json({
-    message: 'Payment receiving details saved successfully.',
+    message: paystackSettlementBankCode
+      ? `Automated payout account synced (${PLATFORM_FEE_PERCENT}% commission split) and payout settings saved.`
+      : 'Payment receiving details saved successfully.',
     profile: refreshed ? formatSellerProfile(refreshed) : null,
   });
+});
+
+sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const profile = getSellerProfileRow(sellerId);
+  if (!profile) return res.status(404).json({ error: 'Seller profile not found.' });
+
+  if (!profile.agreement_accepted) {
+    return res.status(400).json({
+      error: 'Please accept the AIDOOMART Seller Platform Agreement before linking an automated payout account.',
+    });
+  }
+  if (!isPaystackConfigured()) {
+    return res.status(503).json({
+      error: 'Online payout verification is not configured on the server yet.',
+    });
+  }
+
+  const bankCode = sanitizeText(req.body?.settlementBankCode || req.body?.bankCode, 40);
+  const accountNumber = sanitizeText(req.body?.accountNumber, 30);
+  const settlementType = sanitizeText(req.body?.settlementType, 30) || 'mobile_money';
+
+  if (!bankCode || !accountNumber) {
+    return res.status(400).json({ error: 'Select your Ghana Mobile Money / bank provider and enter your account number.' });
+  }
+
+  try {
+    const resolved = await resolveBankAccount(accountNumber, bankCode);
+    const sub = await upsertSellerSubaccount({
+      existingSubaccountCode: profile.paystack_subaccount_code,
+      businessName: profile.business_name,
+      settlementBankCode: bankCode,
+      accountNumber,
+      primaryContactEmail: profile.email,
+      primaryContactName: profile.legal_name,
+      primaryContactPhone: profile.phone,
+    });
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE seller_profiles
+         SET paystack_subaccount_code = ?,
+             paystack_subaccount_id = ?,
+             paystack_settlement_bank_code = ?,
+             paystack_settlement_account_number = ?,
+             paystack_account_name = ?,
+             paystack_settlement_type = ?,
+             paystack_verified = 1,
+             paystack_last_synced_at = datetime('now'),
+             paystack_error = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        sub.subaccountCode,
+        sub.id || null,
+        bankCode,
+        accountNumber,
+        resolved.accountName,
+        settlementType,
+        profile.id
+      );
+
+      db.prepare(
+        `INSERT INTO seller_audit_logs (
+          seller_profile_id, actor_user_id, action, previous_status, new_status,
+          verified_badge_state, physical_inspection_conducted, notes
+        ) VALUES (?, ?, 'Payout Account Synced', ?, ?, ?, ?, ?)`
+      ).run(
+        profile.id,
+        sellerId,
+        profile.application_status,
+        profile.application_status,
+        profile.verified_badge,
+        profile.physical_inspection_conducted,
+        `Linked Payout Account ${sub.subaccountCode} (${resolved.accountName}) at ${PLATFORM_FEE_PERCENT}% AIDOOMART commission split.`
+      );
+
+      recordActivityLog({
+        actorUserId: sellerId,
+        actorEmail: profile.email,
+        actorRole: 'seller',
+        eventType: 'payout_account_synced',
+        summary: `${profile.business_name} linked payout account ${sub.subaccountCode}`,
+        details: `Account: ${resolved.accountName} (${PLATFORM_FEE_PERCENT}% platform fee)`,
+      });
+    })();
+
+    const refreshed = getSellerProfileRow(sellerId);
+    return res.json({
+      message: `Automated payout account ${sub.subaccountCode} verified and linked!`,
+      subaccountCode: sub.subaccountCode,
+      accountName: resolved.accountName,
+      profile: refreshed ? formatSellerProfile(refreshed) : null,
+    });
+  } catch (err: any) {
+    const errMsg = err?.message || 'Unable to verify and link automated payout account.';
+    db.prepare(`UPDATE seller_profiles SET paystack_error = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      errMsg.slice(0, 400),
+      profile.id
+    );
+    return res.status(400).json({ error: errMsg });
+  }
 });
 
 sellerRouter.get('/products', (req: Request, res: Response) => {
@@ -730,6 +982,11 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
   if (!profile || profile.application_status !== 'Approved') {
     return res.status(403).json({
       error: 'Your seller application must be approved by an administrator before publishing products.',
+    });
+  }
+  if (!profile.agreement_accepted) {
+    return res.status(403).json({
+      error: 'Please accept the AIDOOMART Seller Platform Agreement before listing products.',
     });
   }
 
@@ -823,6 +1080,11 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   const stock = req.body?.stock !== undefined ? Math.floor(Number(req.body.stock)) : Number(existing.stock);
   const published =
     typeof req.body?.published === 'boolean' ? (req.body.published ? 1 : 0) : existing.published;
+  if (published === 1 && !profile.agreement_accepted) {
+    return res.status(403).json({
+      error: 'Please accept the AIDOOMART Seller Platform Agreement before publishing products.',
+    });
+  }
   const sizes = Array.isArray(req.body?.sizes)
     ? req.body.sizes.map((v: unknown) => sanitizeText(v, 40)).filter(Boolean)
     : JSON.parse(existing.sizes_json || '[]');
@@ -942,13 +1204,31 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
 
     const trackingEvents = db
       .prepare(
-        `SELECT ote.id, ote.stage, ote.location, ote.note, u.role AS actorRole, ote.created_at AS createdAt
+        `SELECT ote.id, ote.stage, ote.location, ote.note, ote.courier_name AS courierName,
+                ote.waybill_number AS waybillNumber, u.role AS actorRole, ote.created_at AS createdAt
          FROM order_tracking_events ote
          JOIN users u ON u.id = ote.actor_user_id
          WHERE ote.order_id = ?
          ORDER BY ote.created_at DESC, ote.id DESC`
       )
       .all(r.id);
+
+    const refundRow = db
+      .prepare(`SELECT * FROM refund_requests WHERE order_id = ?`)
+      .get(r.id) as Record<string, any> | undefined;
+
+    const refundEvents = refundRow
+      ? db
+          .prepare(
+            `SELECT re.id, re.stage, re.actor_role AS actorRole, COALESCE(u.full_name, 'System') AS actorName,
+                    re.note, re.created_at AS createdAt
+             FROM refund_events re
+             LEFT JOIN users u ON u.id = re.actor_user_id
+             WHERE re.refund_request_id = ?
+             ORDER BY re.created_at DESC, re.id DESC`
+          )
+          .all(refundRow.id)
+      : [];
 
     return {
       id: r.id,
@@ -975,6 +1255,11 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
       trackingNote: r.tracking_note || '',
       estimatedDelivery: r.estimated_delivery || '',
       courierContact: r.courier_contact || '',
+      courierName: r.courier_name || '',
+      waybillNumber: r.waybill_number || '',
+      hasDeliveryPin: Boolean(r.delivery_pin),
+      deliveryConfirmedBy: r.delivery_confirmed_by || '',
+      deliveryConfirmedAt: r.delivery_confirmed_at || null,
       trackingEvents,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -988,6 +1273,13 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
             amountReported: payment.amount_reported !== null ? Number(payment.amount_reported) : null,
             amountConfirmed: payment.amount_confirmed !== null ? Number(payment.amount_confirmed) : null,
             paymentMethod: payment.payment_method,
+            paymentGateway: payment.payment_gateway || 'manual',
+            paystackReference: payment.paystack_reference || null,
+            paystackChannel: payment.paystack_channel || null,
+            paystackPaidAt: payment.paystack_paid_at || null,
+            platformFeePercent: Number(payment.platform_fee_percent ?? PLATFORM_FEE_PERCENT),
+            platformFeeAmount: Number(payment.platform_fee_amount ?? 0),
+            sellerPayoutAmount: Number(payment.seller_payout_amount ?? 0),
             transactionReference: payment.transaction_reference,
             reportedPaidAt: payment.reported_paid_at,
             buyerNotes: payment.buyer_notes,
@@ -996,6 +1288,28 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
             verifiedAt: payment.verified_at,
             sellerNotes: payment.seller_notes,
             history,
+          }
+        : null,
+      refundRequest: refundRow
+        ? {
+            id: refundRow.id,
+            orderId: refundRow.order_id,
+            orderReference: refundRow.order_reference,
+            amountRequested: Number(refundRow.amount_requested),
+            reasonCategory: refundRow.reason_category,
+            reasonDetails: refundRow.reason_details,
+            returnAccountDetails: refundRow.return_account_details || '',
+            stage: refundRow.stage,
+            sellerResponseNote: refundRow.seller_response_note || '',
+            sellerRespondedAt: refundRow.seller_responded_at || null,
+            adminDecisionNote: refundRow.admin_decision_note || '',
+            adminDecidedAt: refundRow.admin_decided_at || null,
+            paystackRefundId: refundRow.paystack_refund_id || null,
+            paystackRefundStatus: refundRow.paystack_refund_status || null,
+            refundedAt: refundRow.refunded_at || null,
+            createdAt: refundRow.created_at,
+            updatedAt: refundRow.updated_at,
+            events: refundEvents,
           }
         : null,
     };
@@ -1013,6 +1327,15 @@ const ALLOWED_ORDER_STATUSES = new Set([
   'Cancelled',
 ]);
 
+const ORDER_TRANSITIONS: Record<string, Set<string>> = {
+  'Pending Seller Confirmation': new Set(['Pending Seller Confirmation', 'Confirmed', 'Processing', 'Cancelled']),
+  Confirmed: new Set(['Confirmed', 'Processing', 'Ready for Pickup / Dispatch', 'Cancelled']),
+  Processing: new Set(['Processing', 'Ready for Pickup / Dispatch', 'Cancelled']),
+  'Ready for Pickup / Dispatch': new Set(['Ready for Pickup / Dispatch', 'Completed']),
+  Completed: new Set(['Completed']),
+  Cancelled: new Set(['Cancelled']),
+};
+
 sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => {
   const sellerId = req.authUser!.id;
   const orderId = parsePositiveIntId(req.params.id);
@@ -1020,6 +1343,10 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
     return res.status(400).json({ error: 'Invalid order ID.' });
   }
   const nextStatus = sanitizeText(req.body?.orderStatus, 60);
+  const courierNameInput = sanitizeText(req.body?.courierName, 100);
+  const waybillInput = sanitizeText(req.body?.waybillNumber, 100);
+  const locationInput = sanitizeText(req.body?.trackingLocation, 140);
+  const deliveryPinInput = sanitizeText(req.body?.deliveryPin, 20);
 
   if (!ALLOWED_ORDER_STATUSES.has(nextStatus)) {
     return res.status(400).json({ error: 'Invalid order status.' });
@@ -1037,11 +1364,48 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
   if (!order) {
     return res.status(404).json({ error: 'Order not found.' });
   }
-  if (order.order_status === 'Cancelled' && nextStatus !== 'Cancelled') {
+
+  const allowedNext = ORDER_TRANSITIONS[order.order_status];
+  if (!allowedNext || !allowedNext.has(nextStatus)) {
     return res.status(400).json({
-      error: 'Cancelled orders cannot be reopened because product stock has already been restored.',
+      error: `Invalid order workflow transition from "${order.order_status}" to "${nextStatus}". Follow Confirmed -> Processing -> Ready for Pickup / Dispatch -> Completed.`,
     });
   }
+
+  const finalCourierName = courierNameInput || order.courier_name || '';
+  const finalWaybill = waybillInput || order.waybill_number || '';
+  const finalLocation = locationInput || order.tracking_location || '';
+
+  if (nextStatus === 'Ready for Pickup / Dispatch' && (!finalCourierName || !finalWaybill || !finalLocation)) {
+    return res.status(400).json({
+      error:
+        'To mark an order Dispatched / Ready for Pickup, provide the Courier / Rider Name, Waybill / Tracking Number, and current Checkpoint Location.',
+    });
+  }
+
+  let deliveryConfirmedBy = order.delivery_confirmed_by || '';
+  let deliveryConfirmedAt = order.delivery_confirmed_at || null;
+  if (nextStatus === 'Completed' && order.order_status !== 'Completed') {
+    if (order.delivery_confirmed_by !== 'buyer') {
+      if (!order.delivery_pin) {
+        return res.status(400).json({
+          error:
+            'No Delivery Confirmation PIN exists yet for this order. Dispatch the order first or ask the buyer to confirm delivery in their account.',
+        });
+      }
+      if (!deliveryPinInput || !safeTimingEqual(deliveryPinInput, String(order.delivery_pin))) {
+        return res.status(400).json({
+          error:
+            'Valid 6-digit Delivery Confirmation PIN from the buyer is required to mark this order Completed (or ask the buyer to click Confirm Delivery Received).',
+        });
+      }
+      deliveryConfirmedBy = 'seller_pin';
+      deliveryConfirmedAt = new Date().toISOString();
+    }
+  }
+
+  const shouldEnsurePin = ['Confirmed', 'Processing', 'Ready for Pickup / Dispatch'].includes(nextStatus);
+  const deliveryPin = order.delivery_pin || (shouldEnsurePin ? generateDeliveryPin() : '');
 
   const statusToStage: Record<string, string> = {
     'Pending Seller Confirmation': 'Order Placed',
@@ -1066,18 +1430,35 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
 
     db.prepare(
       `UPDATE orders
-       SET order_status = ?, tracking_stage = ?, updated_at = datetime('now')
+       SET order_status = ?, tracking_stage = ?, tracking_location = ?,
+           courier_name = ?, waybill_number = ?, delivery_pin = ?,
+           delivery_confirmed_by = ?, delivery_confirmed_at = ?,
+           updated_at = datetime('now')
        WHERE id = ?`
-    ).run(nextStatus, derivedStage, orderId);
+    ).run(
+      nextStatus,
+      derivedStage,
+      finalLocation,
+      finalCourierName,
+      finalWaybill,
+      deliveryPin,
+      deliveryConfirmedBy,
+      deliveryConfirmedAt,
+      orderId
+    );
 
     db.prepare(
-      `INSERT INTO order_tracking_events (order_id, stage, location, note, actor_user_id)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(
       orderId,
       derivedStage,
-      order.tracking_location || '',
-      `Seller updated order workflow to "${nextStatus}".`,
+      finalLocation,
+      nextStatus === 'Completed'
+        ? `Order marked Completed (verified via ${deliveryConfirmedBy === 'buyer' ? 'Buyer Confirmation' : 'Buyer Delivery PIN'}).`
+        : `Seller updated order workflow to "${nextStatus}".`,
+      finalCourierName,
+      finalWaybill,
       sellerId
     );
   })();
@@ -1085,8 +1466,10 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
   createNotification({
     userId: order.buyer_id,
     title: `Order ${order.order_reference} Updated`,
-    message: `${order.business_name} updated your order status to: ${nextStatus}.`,
-    link: `/track-order?code=${order.order_reference}`,
+    message: `${order.business_name} updated your order status to: ${nextStatus}.${
+      finalWaybill ? ` Waybill: ${finalWaybill}` : ''
+    }`,
+    link: `/buyer-dashboard/orders/${orderId}`,
     type: 'order_update',
   });
 
@@ -1101,6 +1484,7 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
       <p>Hello ${escapeHtml(order.buyer_name)},</p>
       <p>Seller <strong>${escapeHtml(order.business_name)}</strong> has updated order <strong>${escapeHtml(order.order_reference)}</strong> to:</p>
       <p style="font-size:16px;font-weight:700;color:#0B1F3A;">${escapeHtml(nextStatus)}</p>
+      ${finalCourierName ? `<p><strong>Courier:</strong> ${escapeHtml(finalCourierName)}${finalWaybill ? ` · <strong>Waybill:</strong> ${escapeHtml(finalWaybill)}` : ''}</p>` : ''}
     `,
     ctaLabel: 'Track Your Order',
     ctaUrl: `${baseUrl}/track-order?code=${encodeURIComponent(order.order_reference)}`,
@@ -1120,6 +1504,9 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
   const trackingNote = sanitizeText(req.body?.trackingNote, 400);
   const estimatedDelivery = sanitizeText(req.body?.estimatedDelivery, 100);
   const courierContact = sanitizeText(req.body?.courierContact, 100);
+  const courierNameInput = sanitizeText(req.body?.courierName, 100);
+  const waybillInput = sanitizeText(req.body?.waybillNumber, 100);
+  const deliveryPinInput = sanitizeText(req.body?.deliveryPin, 20);
   const requestedStatus = sanitizeText(req.body?.orderStatus, 60);
 
   if (!trackingStage) {
@@ -1150,11 +1537,58 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
     ? requestedStatus
     : order.order_status;
 
+  const allowedNext = ORDER_TRANSITIONS[order.order_status];
+  if (requestedStatus && (!allowedNext || !allowedNext.has(nextOrderStatus))) {
+    return res.status(400).json({
+      error: `Invalid order workflow transition from "${order.order_status}" to "${nextOrderStatus}".`,
+    });
+  }
+
+  const finalCourierName = courierNameInput || order.courier_name || '';
+  const finalWaybill = waybillInput || order.waybill_number || '';
+  const stageNeedsDispatchInfo =
+    nextOrderStatus === 'Ready for Pickup / Dispatch' ||
+    ['In Transit', 'Out for Delivery', 'Dispatched / Ready for Pickup', 'Ready for Pickup'].includes(trackingStage);
+
+  if (stageNeedsDispatchInfo && (!finalCourierName || !finalWaybill || !trackingLocation)) {
+    return res.status(400).json({
+      error:
+        'Dispatch & transit updates require Courier / Provider Name, Waybill / Tracking Number, and current Checkpoint Location.',
+    });
+  }
+
+  let deliveryConfirmedBy = order.delivery_confirmed_by || '';
+  let deliveryConfirmedAt = order.delivery_confirmed_at || null;
+  if (
+    (nextOrderStatus === 'Completed' || trackingStage === 'Delivered / Completed') &&
+    order.order_status !== 'Completed'
+  ) {
+    if (order.delivery_confirmed_by !== 'buyer') {
+      if (!order.delivery_pin) {
+        return res.status(400).json({
+          error: 'No Delivery Confirmation PIN exists yet. Dispatch the order before completing.',
+        });
+      }
+      if (!deliveryPinInput || !safeTimingEqual(deliveryPinInput, String(order.delivery_pin))) {
+        return res.status(400).json({
+          error:
+            'Enter the buyer’s 6-digit Delivery Confirmation PIN to complete this order (or have the buyer confirm delivery).',
+        });
+      }
+      deliveryConfirmedBy = 'seller_pin';
+      deliveryConfirmedAt = new Date().toISOString();
+    }
+  }
+
+  const deliveryPin = order.delivery_pin || generateDeliveryPin();
+
   db.transaction(() => {
     db.prepare(
       `UPDATE orders
        SET order_status = ?, tracking_stage = ?, tracking_location = ?, tracking_note = ?,
-           estimated_delivery = ?, courier_contact = ?, updated_at = datetime('now')
+           estimated_delivery = ?, courier_contact = ?, courier_name = ?, waybill_number = ?,
+           delivery_pin = ?, delivery_confirmed_by = ?, delivery_confirmed_at = ?,
+           updated_at = datetime('now')
        WHERE id = ?`
     ).run(
       nextOrderStatus,
@@ -1163,17 +1597,24 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
       trackingNote,
       estimatedDelivery,
       courierContact,
+      finalCourierName,
+      finalWaybill,
+      deliveryPin,
+      deliveryConfirmedBy,
+      deliveryConfirmedAt,
       orderId
     );
 
     db.prepare(
-      `INSERT INTO order_tracking_events (order_id, stage, location, note, actor_user_id)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(
       orderId,
       trackingStage,
       trackingLocation,
       trackingNote || `Order milestone updated to ${trackingStage}.`,
+      finalCourierName,
+      finalWaybill,
       sellerId
     );
   })();
@@ -1181,7 +1622,9 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
   createNotification({
     userId: order.buyer_id,
     title: `Tracking Update: ${order.order_reference}`,
-    message: `${order.business_name}: ${trackingStage}${trackingLocation ? ` (${trackingLocation})` : ''}${trackingNote ? ` — ${trackingNote}` : ''}`,
+    message: `${order.business_name}: ${trackingStage}${trackingLocation ? ` (${trackingLocation})` : ''}${
+      finalWaybill ? ` · Waybill ${finalWaybill}` : ''
+    }`,
     link: `/track-order?code=${order.order_reference}`,
     type: 'tracking_update',
   });
@@ -1198,9 +1641,11 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
       <p><strong>${escapeHtml(order.business_name)}</strong> posted a tracking update for your order <strong>${escapeHtml(order.order_reference)}</strong>:</p>
       <div style="margin:16px 0;padding:14px 16px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;">
         <p style="margin:0 0 6px 0;"><strong>Stage:</strong> ${escapeHtml(trackingStage)}</p>
+        ${finalCourierName ? `<p style="margin:0 0 6px 0;"><strong>Courier:</strong> ${escapeHtml(finalCourierName)}</p>` : ''}
+        ${finalWaybill ? `<p style="margin:0 0 6px 0;"><strong>Waybill / Tracking #:</strong> ${escapeHtml(finalWaybill)}</p>` : ''}
         ${trackingLocation ? `<p style="margin:0 0 6px 0;"><strong>Location:</strong> ${escapeHtml(trackingLocation)}</p>` : ''}
         ${estimatedDelivery ? `<p style="margin:0 0 6px 0;"><strong>Estimated Arrival:</strong> ${escapeHtml(estimatedDelivery)}</p>` : ''}
-        ${courierContact ? `<p style="margin:0 0 6px 0;"><strong>Rider / Courier:</strong> ${escapeHtml(courierContact)}</p>` : ''}
+        ${courierContact ? `<p style="margin:0 0 6px 0;"><strong>Rider Contact:</strong> ${escapeHtml(courierContact)}</p>` : ''}
         ${trackingNote ? `<p style="margin:0;"><strong>Note:</strong> ${escapeHtml(trackingNote)}</p>` : ''}
       </div>
     `,
@@ -1233,13 +1678,13 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
     amount_mismatch: { status: 'Payment Amount Mismatch', action: 'Seller Flagged Incorrect Amount' },
     under_review: { status: 'Payment Under Review', action: 'Seller Flagged Unmatched / Suspicious Report' },
     request_info: { status: 'Payment Under Review', action: 'Seller Requested Additional Payment Information' },
-    refund_pending: { status: 'Refund Pending', action: 'Seller Marked Refund Pending' },
-    refunded: { status: 'Refunded', action: 'Seller Marked Refund Completed' },
   };
 
   const mapped = decisionMap[decision];
   if (!mapped) {
-    return res.status(400).json({ error: 'Invalid payment verification decision.' });
+    return res.status(400).json({
+      error: 'Invalid payment verification decision. Refunds must go through the multi-stage Refund Review workflow.',
+    });
   }
 
   const row = db
@@ -1255,6 +1700,11 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
   if (!row) {
     return res.status(404).json({ error: 'Payment record not found.' });
   }
+  if (row.payment_gateway === 'paystack' && row.status === 'Payment Confirmed') {
+    return res.status(400).json({
+      error: 'Online payments are verified automatically and cannot be overridden manually.',
+    });
+  }
   if (decision === 'confirm' && row.order_status === 'Cancelled') {
     return res.status(400).json({ error: 'Cannot confirm payment on a cancelled order.' });
   }
@@ -1264,13 +1714,32 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
       ? Number((amountConfirmedRaw && amountConfirmedRaw > 0 ? amountConfirmedRaw : row.amount_due).toFixed(2))
       : row.amount_confirmed;
 
+  const platformFeeAmount =
+    decision === 'confirm' && confirmedAmt
+      ? Number(((Number(confirmedAmt) * PLATFORM_FEE_PERCENT) / 100).toFixed(2))
+      : Number(row.platform_fee_amount || 0);
+  const sellerPayoutAmount =
+    decision === 'confirm' && confirmedAmt
+      ? Number((Number(confirmedAmt) - platformFeeAmount).toFixed(2))
+      : Number(row.seller_payout_amount || 0);
+
   db.transaction(() => {
     db.prepare(
       `UPDATE payments
-       SET status = ?, amount_confirmed = ?, verified_by_id = ?, verified_at = datetime('now'),
+       SET status = ?, amount_confirmed = ?, platform_fee_percent = ?, platform_fee_amount = ?, seller_payout_amount = ?,
+           verified_by_id = ?, verified_at = datetime('now'),
            seller_notes = ?, updated_at = datetime('now')
        WHERE id = ?`
-    ).run(mapped.status, confirmedAmt, seller.id, sellerNotes || null, row.id);
+    ).run(
+      mapped.status,
+      confirmedAmt,
+      PLATFORM_FEE_PERCENT,
+      platformFeeAmount,
+      sellerPayoutAmount,
+      seller.id,
+      sellerNotes || null,
+      row.id
+    );
 
     db.prepare(
       `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -1309,6 +1778,359 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
   return res.json({ message: `Payment updated to ${mapped.status}.`, status: mapped.status });
 });
 
+sellerRouter.get('/refunds', (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const rows = db
+    .prepare(
+      `SELECT rr.*, u_b.full_name AS buyer_name, u_b.email AS buyer_email, u_b.phone AS buyer_phone,
+              p.payment_gateway, p.paystack_reference, p.status AS payment_status
+       FROM refund_requests rr
+       JOIN users u_b ON u_b.id = rr.buyer_id
+       JOIN payments p ON p.id = rr.payment_id
+       WHERE rr.seller_id = ?
+       ORDER BY rr.updated_at DESC`
+    )
+    .all(sellerId) as Record<string, any>[];
+
+  const eventStmt = db.prepare(
+    `SELECT re.id, re.stage, re.actor_role AS actorRole, COALESCE(u.full_name, 'System') AS actorName,
+            re.note, re.created_at AS createdAt
+     FROM refund_events re
+     LEFT JOIN users u ON u.id = re.actor_user_id
+     WHERE re.refund_request_id = ?
+     ORDER BY re.created_at DESC, re.id DESC`
+  );
+
+  return res.json({
+    refunds: rows.map((r) => ({
+      id: r.id,
+      orderId: r.order_id,
+      orderReference: r.order_reference,
+      buyerName: r.buyer_name,
+      buyerEmail: r.buyer_email,
+      buyerPhone: r.buyer_phone || '',
+      amountRequested: Number(r.amount_requested),
+      reasonCategory: r.reason_category,
+      reasonDetails: r.reason_details,
+      returnAccountDetails: r.return_account_details || '',
+      stage: r.stage,
+      paymentGateway: r.payment_gateway || 'manual',
+      paystackReference: r.paystack_reference || null,
+      sellerResponseNote: r.seller_response_note || '',
+      sellerRespondedAt: r.seller_responded_at || null,
+      adminDecisionNote: r.admin_decision_note || '',
+      adminDecidedAt: r.admin_decided_at || null,
+      paystackRefundId: r.paystack_refund_id || null,
+      paystackRefundStatus: r.paystack_refund_status || null,
+      refundedAt: r.refunded_at || null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      events: eventStmt.all(r.id),
+    })),
+  });
+});
+
+sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Response) => {
+  const seller = req.authUser!;
+  const refundId = parsePositiveIntId(req.params.refundId);
+  if (!refundId) {
+    return res.status(400).json({ error: 'Invalid refund request ID.' });
+  }
+
+  const action = sanitizeText(req.body?.action, 30);
+  const note = sanitizeText(req.body?.note, 600);
+  const manualRefundReference = sanitizeText(req.body?.manualRefundReference, 100);
+
+  if (!['approve', 'dispute', 'mark_review'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid refund action. Choose approve, dispute, or mark_review.' });
+  }
+  if (action === 'dispute' && note.length < 10) {
+    return res.status(400).json({
+      error: 'Please provide a clear explanation (at least 10 characters) when disputing a buyer refund request.',
+    });
+  }
+
+  const row = db
+    .prepare(
+      `SELECT rr.*, p.payment_gateway, p.paystack_reference, p.status AS payment_status,
+              u_b.email AS buyer_email, u_b.full_name AS buyer_name, sp.business_name
+       FROM refund_requests rr
+       JOIN payments p ON p.id = rr.payment_id
+       JOIN users u_b ON u_b.id = rr.buyer_id
+       JOIN seller_profiles sp ON sp.user_id = rr.seller_id
+       WHERE rr.id = ? AND rr.seller_id = ?`
+    )
+    .get(refundId, seller.id) as Record<string, any> | undefined;
+
+  if (!row) {
+    return res.status(404).json({ error: 'Refund request not found.' });
+  }
+
+  if (!['Requested', 'Under Seller Review', 'Seller Approved'].includes(row.stage)) {
+    return res.status(400).json({
+      error: `This refund request is already at stage "${row.stage}" and cannot be modified by the seller.`,
+    });
+  }
+
+  const baseUrl = getAppBaseUrl(req);
+
+  if (action === 'mark_review') {
+    if (row.stage !== 'Requested') {
+      return res.status(400).json({ error: 'Refund request is already past Requested stage.' });
+    }
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE refund_requests SET stage = 'Under Seller Review', seller_response_note = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(note || 'Seller is reviewing the refund evidence and order dispatch record.', refundId);
+      db.prepare(
+        `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+         VALUES (?, 'Under Seller Review', ?, 'seller', ?)`
+      ).run(refundId, seller.id, note || 'Seller began reviewing the refund claim.');
+      createNotification({
+        userId: row.buyer_id,
+        title: `Refund Under Seller Review: ${row.order_reference}`,
+        message: `${row.business_name} is reviewing your refund request (${row.reason_category}).`,
+        link: `/buyer-dashboard/orders/${row.order_id}`,
+        type: 'refund_update',
+      });
+    })();
+    return res.json({ message: 'Refund marked Under Seller Review.', stage: 'Under Seller Review' });
+  }
+
+  if (action === 'dispute') {
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE refund_requests
+         SET stage = 'Disputed', seller_response_note = ?, seller_responded_at = datetime('now'), updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(note, refundId);
+      db.prepare(
+        `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+         VALUES (?, 'Disputed', ?, 'seller', ?)`
+      ).run(refundId, seller.id, note);
+      createNotification({
+        userId: row.buyer_id,
+        title: `Refund Disputed — Escalated to Admin: ${row.order_reference}`,
+        message: `${row.business_name} disputed your refund request. An AIDOOMART Administrator will make the final ruling.`,
+        link: `/buyer-dashboard/orders/${row.order_id}`,
+        type: 'refund_disputed',
+      });
+      const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin'`).all() as Array<{ id: number }>;
+      for (const adm of admins) {
+        createNotification({
+          userId: adm.id,
+          title: `Refund Dispute Requires Review: ${row.order_reference}`,
+          message: `${row.business_name} disputed a GHS ${Number(row.amount_requested).toFixed(2)} refund (${row.reason_category}).`,
+          link: `/admin?tab=refunds`,
+          type: 'refund_disputed',
+        });
+      }
+      recordActivityLog({
+        actorUserId: seller.id,
+        actorEmail: seller.email,
+        actorRole: 'seller',
+        eventType: 'refund_disputed',
+        summary: `Seller disputed refund for ${row.order_reference} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+        details: note,
+      });
+    })();
+
+    await sendAdminAlertEmail({
+      subject: `AIDOOMART Refund Dispute: Order ${row.order_reference}`,
+      eventType: 'admin_refund_dispute',
+      headline: `Refund Dispute Escalated: ${row.order_reference}`,
+      bodyHtml: `
+        <p><strong>${escapeHtml(row.business_name)}</strong> has disputed a refund request from <strong>${escapeHtml(
+          row.buyer_name
+        )}</strong>.</p>
+        <p><strong>Amount:</strong> GHS ${Number(row.amount_requested).toFixed(2)}<br/>
+           <strong>Buyer Reason:</strong> ${escapeHtml(row.reason_category)} — ${escapeHtml(row.reason_details)}<br/>
+           <strong>Seller Dispute Note:</strong> ${escapeHtml(note)}</p>
+      `,
+      ctaLabel: 'Review Dispute in Admin Dashboard',
+      ctaUrl: `${baseUrl}/admin?tab=refunds`,
+    }).catch(() => {});
+
+    return res.json({
+      message: 'Refund request disputed and escalated to Administrator review.',
+      stage: 'Disputed',
+    });
+  }
+
+  // action === 'approve'
+  if (row.payment_gateway === 'paystack' && row.paystack_reference) {
+    if (!isPaystackConfigured()) {
+      return res.status(503).json({
+        error: 'Online payment gateway is not configured on this server to execute automatic refunds.',
+      });
+    }
+    try {
+      const psRefund = await createRefund({
+        transactionReference: row.paystack_reference,
+        amountGhs: Number(row.amount_requested),
+        customerNote: `Approved refund for ${row.order_reference}: ${row.reason_category}`,
+        merchantNote: note || `Seller approved refund for ${row.order_reference}`,
+      });
+
+      const isImmediateProcessed = psRefund.status === 'processed';
+      const nextStage = isImmediateProcessed ? 'Refunded' : 'Processing Paystack Refund';
+      const nextPaymentStatus = isImmediateProcessed ? 'Refunded' : 'Refund Pending';
+
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE refund_requests
+           SET stage = ?, seller_response_note = ?, seller_responded_at = datetime('now'),
+               paystack_refund_id = ?, paystack_refund_status = ?,
+               refunded_at = CASE WHEN ? = 'Refunded' THEN datetime('now') ELSE refunded_at END,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(
+          nextStage,
+          note || 'Approved by seller; online refund initiated.',
+          String(psRefund.id || ''),
+          psRefund.status,
+          nextStage,
+          refundId
+        );
+
+        db.prepare(
+          `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+           VALUES (?, 'Seller Approved', ?, 'seller', ?)`
+        ).run(refundId, seller.id, note || 'Seller approved the buyer refund request.');
+
+        db.prepare(
+          `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+           VALUES (?, ?, ?, 'system', ?)`
+        ).run(
+          refundId,
+          nextStage,
+          seller.id,
+          `Online refund initiated (ID: ${psRefund.id || 'pending'}, Status: ${psRefund.status}).`
+        );
+
+        db.prepare(
+          `UPDATE payments
+           SET status = ?, paystack_refund_id = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(nextPaymentStatus, String(psRefund.id || ''), seller.id, row.payment_id);
+
+        db.prepare(
+          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+           VALUES (?, 'Seller Approved Online Refund', ?, ?, ?)`
+        ).run(
+          row.payment_id,
+          nextPaymentStatus,
+          seller.id,
+          `Online refund ${psRefund.status} (ID: ${psRefund.id || 'N/A'}).`
+        );
+
+        createNotification({
+          userId: row.buyer_id,
+          title: `Refund ${isImmediateProcessed ? 'Completed' : 'Approved'}: ${row.order_reference}`,
+          message: `${row.business_name} approved your refund of GHS ${Number(row.amount_requested).toFixed(2)}. Status: ${psRefund.status}.`,
+          link: `/buyer-dashboard/orders/${row.order_id}`,
+          type: 'refund_update',
+        });
+      })();
+
+      await sendTransactionalEmail({
+        toEmail: row.buyer_email,
+        toName: row.buyer_name,
+        subject: `Refund Approved for Order ${row.order_reference}`,
+        eventType: 'buyer_refund_approved',
+        headline: `Refund Approved: ${row.order_reference}`,
+        bodyHtml: `
+          <p>Hello ${escapeHtml(row.buyer_name)},</p>
+          <p>Your refund request for order <strong>${escapeHtml(row.order_reference)}</strong> (<strong>GHS ${Number(
+            row.amount_requested
+          ).toFixed(2)}</strong>) has been approved and submitted to your original payment method.</p>
+          <p><strong>Status:</strong> ${escapeHtml(isImmediateProcessed ? 'Refunded' : 'Processing Online Refund')}</p>
+          ${note ? `<p><strong>Seller Note:</strong> ${escapeHtml(note)}</p>` : ''}
+        `,
+        ctaLabel: 'View Order & Refund Status',
+        ctaUrl: `${baseUrl}/buyer-dashboard/orders/${row.order_id}`,
+      }).catch(() => {});
+
+      return res.json({
+        message: isImmediateProcessed
+          ? 'Refund approved and processed automatically!'
+          : 'Refund approved and queued for automated settlement.',
+        stage: nextStage,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        error: err?.message || 'Online refund initiation was rejected. Please contact Admin.',
+      });
+    }
+  }
+
+  // Manual payment refund approval flow (requires manual transfer reference to finalize to Refunded)
+  const isFinalizingManual = Boolean(manualRefundReference && manualRefundReference.length >= 4);
+  const nextStage = isFinalizingManual ? 'Refunded' : 'Seller Approved';
+  const nextPayStatus = isFinalizingManual ? 'Refunded' : 'Refund Pending';
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE refund_requests
+       SET stage = ?,
+           seller_response_note = ?,
+           seller_responded_at = COALESCE(seller_responded_at, datetime('now')),
+           refunded_at = CASE WHEN ? = 'Refunded' THEN datetime('now') ELSE refunded_at END,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      nextStage,
+      [note, manualRefundReference ? `Return Ref: ${manualRefundReference}` : ''].filter(Boolean).join(' | '),
+      nextStage,
+      refundId
+    );
+
+    db.prepare(
+      `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+       VALUES (?, ?, ?, 'seller', ?)`
+    ).run(
+      refundId,
+      nextStage,
+      seller.id,
+      isFinalizingManual
+        ? `Manual refund transferred (Ref: ${manualRefundReference}). ${note}`
+        : note || 'Seller approved manual refund; transfer reference pending.'
+    );
+
+    db.prepare(
+      `UPDATE payments SET status = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
+    ).run(nextPayStatus, seller.id, row.payment_id);
+
+    db.prepare(
+      `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(
+      row.payment_id,
+      isFinalizingManual ? 'Manual Refund Completed' : 'Seller Approved Refund',
+      nextPayStatus,
+      seller.id,
+      manualRefundReference ? `Transfer Reference: ${manualRefundReference}` : note || 'Approved by seller.'
+    );
+
+    createNotification({
+      userId: row.buyer_id,
+      title: `Refund ${isFinalizingManual ? 'Completed' : 'Approved'}: ${row.order_reference}`,
+      message: isFinalizingManual
+        ? `${row.business_name} completed your manual refund (Ref: ${manualRefundReference}).`
+        : `${row.business_name} approved your refund request and is preparing return transfer.`,
+      link: `/buyer-dashboard/orders/${row.order_id}`,
+      type: 'refund_update',
+    });
+  })();
+
+  return res.json({
+    message: isFinalizingManual
+      ? 'Refund completed and reference recorded.'
+      : 'Refund approved. Enter your return transfer reference to mark it Refunded.',
+    stage: nextStage,
+  });
+});
+
 // Homepage Marketing & Promotions for Approved Sellers
 sellerRouter.get('/promotions', (req: Request, res: Response) => {
   const rows = db
@@ -1331,6 +2153,11 @@ sellerRouter.post('/promotions', (req: Request, res: Response) => {
   const profile = getSellerProfileRow(sellerId);
   if (!profile || profile.application_status !== 'Approved') {
     return res.status(403).json({ error: 'Only approved sellers can create homepage promotions.' });
+  }
+  if (!profile.agreement_accepted) {
+    return res.status(403).json({
+      error: 'Please accept the AIDOOMART Seller Platform Agreement before submitting promotions.',
+    });
   }
 
   const title = sanitizeText(req.body?.title, 120);

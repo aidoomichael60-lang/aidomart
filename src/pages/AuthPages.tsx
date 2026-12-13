@@ -4,6 +4,7 @@ import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { AuthUser, MarketplaceCategory } from '../types/marketplace';
 import { PhoneInput } from '../components/PhoneInput';
+import { SellerAgreementCard } from '../components/SellerAgreementCard';
 
 const FALLBACK_CATEGORY_NAMES = [
   'Accessories',
@@ -92,6 +93,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [availableCategories, setAvailableCategories] = useState<string[]>(FALLBACK_CATEGORY_NAMES);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
+  const [agreementAccepted, setAgreementAccepted] = useState(false);
 
   useEffect(() => {
     apiRequest<{ categories: MarketplaceCategory[] }>('/api/marketplace/categories')
@@ -308,6 +310,12 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const handleRegister = async (saveAsDraft: boolean) => {
     setError('');
     setInfo('');
+    if (regRole === 'seller' && !saveAsDraft && !agreementAccepted) {
+      setError(
+        'Please read and accept the AIDOOMART Seller Platform Agreement (10% flat commission & compliance terms) before submitting your application.'
+      );
+      return;
+    }
     setSubmitting(true);
     try {
       const data = await apiRequest<{
@@ -330,6 +338,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
           deliveryPickupNotes: deliveryPickupNotes.trim(),
           categories: selectedCategories,
           saveAsDraft,
+          agreementAccepted,
         },
       });
       await refreshUser();
@@ -978,6 +987,11 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                     />
                   </div>
+
+                  <SellerAgreementCard
+                    checked={agreementAccepted}
+                    onChange={setAgreementAccepted}
+                  />
                 </div>
               )}
 

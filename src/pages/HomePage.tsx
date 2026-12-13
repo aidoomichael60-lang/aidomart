@@ -125,9 +125,6 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div className="absolute inset-0 bg-gradient-to-r from-[#061325]/92 via-[#0B1F3A]/72 to-[#061325]/25" />
               <div className="absolute inset-0 max-w-7xl mx-auto px-11 sm:px-6 flex items-center min-w-0">
                 <div className="w-full max-w-xl min-w-0 text-white space-y-1.5 sm:space-y-4">
-                  <p className="text-[10px] sm:text-xs font-medium text-orange-300 tracking-wide truncate">
-                    AIDOOMART Multi-Vendor Marketplace · Slide 0{idx + 1} of 0{slides.length}
-                  </p>
                   <h1 className="font-display text-base sm:text-4xl lg:text-5xl font-extrabold leading-tight [text-wrap:balance] line-clamp-2">
                     {slide.title}
                   </h1>

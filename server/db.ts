@@ -427,9 +427,79 @@ export function initDatabase() {
       details TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS refund_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+      order_reference TEXT NOT NULL,
+      payment_id INTEGER NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+      buyer_id INTEGER NOT NULL REFERENCES users(id),
+      seller_id INTEGER NOT NULL REFERENCES users(id),
+      amount_requested REAL NOT NULL,
+      reason_category TEXT NOT NULL,
+      reason_details TEXT NOT NULL,
+      return_account_details TEXT NOT NULL DEFAULT '',
+      stage TEXT NOT NULL DEFAULT 'Requested'
+        CHECK (stage IN (
+          'Requested',
+          'Under Seller Review',
+          'Seller Approved',
+          'Disputed',
+          'Under Admin Review',
+          'Admin Approved',
+          'Admin Rejected',
+          'Processing Paystack Refund',
+          'Refunded',
+          'Cancelled'
+        )),
+      seller_response_note TEXT NOT NULL DEFAULT '',
+      seller_responded_at TEXT,
+      admin_decision_note TEXT NOT NULL DEFAULT '',
+      admin_decided_by INTEGER REFERENCES users(id),
+      admin_decided_at TEXT,
+      paystack_refund_id TEXT,
+      paystack_refund_status TEXT,
+      refunded_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS refund_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      refund_request_id INTEGER NOT NULL REFERENCES refund_requests(id) ON DELETE CASCADE,
+      stage TEXT NOT NULL,
+      actor_user_id INTEGER REFERENCES users(id),
+      actor_role TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe schema migrations for existing SQLite databases
+  const sellerProfileCols = (db.prepare(`PRAGMA table_info(seller_profiles)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  const missingSellerCols: Array<{ col: string; def: string }> = [
+    { col: 'paystack_subaccount_code', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'paystack_subaccount_id', def: `INTEGER` },
+    { col: 'paystack_settlement_bank_code', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'paystack_settlement_account_number', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'paystack_account_name', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'paystack_settlement_type', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'paystack_verified', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'paystack_last_synced_at', def: `TEXT` },
+    { col: 'paystack_error', def: `TEXT` },
+    { col: 'agreement_accepted', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'agreement_version', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'agreement_accepted_at', def: `TEXT` },
+    { col: 'agreement_accepted_ip', def: `TEXT NOT NULL DEFAULT ''` },
+  ];
+  for (const { col, def } of missingSellerCols) {
+    if (!sellerProfileCols.includes(col)) {
+      db.exec(`ALTER TABLE seller_profiles ADD COLUMN ${col} ${def};`);
+    }
+  }
+
   const orderCols = (db.prepare(`PRAGMA table_info(orders)`).all() as Array<{ name: string }>).map(
     (c) => c.name
   );
@@ -439,10 +509,51 @@ export function initDatabase() {
     { col: 'tracking_note', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'estimated_delivery', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'courier_contact', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'courier_name', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'waybill_number', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'delivery_pin', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'delivery_confirmed_by', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'delivery_confirmed_at', def: `TEXT` },
   ];
   for (const { col, def } of missingOrderCols) {
     if (!orderCols.includes(col)) {
       db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def};`);
+    }
+  }
+
+  const trackingEventCols = (
+    db.prepare(`PRAGMA table_info(order_tracking_events)`).all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  const missingTrackingEventCols: Array<{ col: string; def: string }> = [
+    { col: 'courier_name', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'waybill_number', def: `TEXT NOT NULL DEFAULT ''` },
+  ];
+  for (const { col, def } of missingTrackingEventCols) {
+    if (!trackingEventCols.includes(col)) {
+      db.exec(`ALTER TABLE order_tracking_events ADD COLUMN ${col} ${def};`);
+    }
+  }
+
+  const paymentCols = (db.prepare(`PRAGMA table_info(payments)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  const missingPaymentCols: Array<{ col: string; def: string }> = [
+    { col: 'payment_gateway', def: `TEXT NOT NULL DEFAULT 'manual'` },
+    { col: 'paystack_reference', def: `TEXT` },
+    { col: 'paystack_access_code', def: `TEXT` },
+    { col: 'paystack_authorization_url', def: `TEXT` },
+    { col: 'paystack_transaction_id', def: `TEXT` },
+    { col: 'paystack_channel', def: `TEXT` },
+    { col: 'paystack_paid_at', def: `TEXT` },
+    { col: 'platform_fee_percent', def: `REAL NOT NULL DEFAULT 10` },
+    { col: 'platform_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'seller_payout_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'paystack_subaccount_code', def: `TEXT` },
+    { col: 'paystack_refund_id', def: `TEXT` },
+  ];
+  for (const { col, def } of missingPaymentCols) {
+    if (!paymentCols.includes(col)) {
+      db.exec(`ALTER TABLE payments ADD COLUMN ${col} ${def};`);
     }
   }
 

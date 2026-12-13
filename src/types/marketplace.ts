@@ -35,6 +35,79 @@ export type PromotionStatus =
   | 'Expired'
   | 'Unpublished';
 
+export const PLATFORM_FEE_PERCENT = 10;
+export const SELLER_AGREEMENT_VERSION = '2026-01-GHS-10PCT';
+
+export const VALID_REFUND_REASONS = [
+  'Item Not Received',
+  'Damaged or Defective Item',
+  'Wrong Item or Variation Delivered',
+  'Missing Parts or Incomplete Order',
+  'Quality Significantly Different from Listing',
+  'Seller Cancelled / Out of Stock',
+  'Duplicate or Overcharged Payment',
+] as const;
+
+export type ValidRefundReason = (typeof VALID_REFUND_REASONS)[number];
+
+export type RefundStage =
+  | 'Requested'
+  | 'Under Seller Review'
+  | 'Seller Approved'
+  | 'Disputed'
+  | 'Under Admin Review'
+  | 'Admin Approved'
+  | 'Admin Rejected'
+  | 'Processing Paystack Refund'
+  | 'Refunded'
+  | 'Cancelled';
+
+export interface RefundEvent {
+  id: number;
+  stage: RefundStage | string;
+  actorRole: 'buyer' | 'seller' | 'admin' | 'system' | string;
+  actorName: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface RefundRequest {
+  id: number;
+  orderId: number;
+  orderReference: string;
+  amountRequested: number;
+  reasonCategory: ValidRefundReason | string;
+  reasonDetails: string;
+  returnAccountDetails: string;
+  stage: RefundStage | string;
+  sellerResponseNote: string;
+  sellerRespondedAt: string | null;
+  adminDecisionNote: string;
+  adminDecidedAt: string | null;
+  paystackRefundId: string | null;
+  paystackRefundStatus: string | null;
+  refundedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  events: RefundEvent[];
+  buyerName?: string;
+  buyerEmail?: string;
+  buyerPhone?: string;
+  sellerBusinessName?: string;
+  sellerEmail?: string;
+  paymentGateway?: 'manual' | 'paystack' | string;
+  paystackReference?: string | null;
+  paymentStatus?: PaymentStatus | string;
+}
+
+export interface PaystackProvider {
+  name: string;
+  code: string;
+  type: 'mobile_money' | 'ghipss' | string;
+  currency: string;
+  active: boolean;
+}
+
 export interface AuthUser {
   id: number;
   email: string;
@@ -86,6 +159,17 @@ export interface SellerProfile {
   reviewedByName: string | null;
   reviewedAt: string | null;
   paymentSettings: SellerPaymentSettings;
+  paystackSubaccountCode?: string;
+  paystackSettlementBankCode?: string;
+  paystackSettlementAccountNumber?: string;
+  paystackAccountName?: string;
+  paystackSettlementType?: string;
+  paystackVerified?: boolean;
+  paystackLastSyncedAt?: string | null;
+  paystackError?: string | null;
+  agreementAccepted?: boolean;
+  agreementVersion?: string;
+  agreementAcceptedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -174,6 +258,14 @@ export interface OrderPayment {
   amountReported: number | null;
   amountConfirmed: number | null;
   paymentMethod: string | null;
+  paymentGateway?: 'manual' | 'paystack' | string;
+  paystackReference?: string | null;
+  paystackAuthorizationUrl?: string | null;
+  paystackChannel?: string | null;
+  paystackPaidAt?: string | null;
+  platformFeePercent?: number;
+  platformFeeAmount?: number;
+  sellerPayoutAmount?: number;
   transactionReference: string | null;
   reportedPaidAt: string | null;
   buyerNotes: string | null;
@@ -189,6 +281,8 @@ export interface OrderTrackingEvent {
   stage: string;
   location: string;
   note: string;
+  courierName?: string;
+  waybillNumber?: string;
   actorRole: string;
   createdAt: string;
 }
@@ -205,6 +299,7 @@ export interface Order {
   sellerBusinessName: string;
   sellerVerifiedBadge: boolean;
   sellerPhone?: string;
+  sellerPaystackEnabled?: boolean;
   sellerPaymentSettings?: SellerPaymentSettings;
   fulfillmentMethod: 'Delivery' | 'Pickup';
   deliveryAddress: string;
@@ -220,11 +315,18 @@ export interface Order {
   trackingNote?: string;
   estimatedDelivery?: string;
   courierContact?: string;
+  courierName?: string;
+  waybillNumber?: string;
+  deliveryPin?: string;
+  hasDeliveryPin?: boolean;
+  deliveryConfirmedBy?: string;
+  deliveryConfirmedAt?: string | null;
   trackingEvents?: OrderTrackingEvent[];
   createdAt: string;
   updatedAt: string;
   items: OrderItem[];
   payment: OrderPayment;
+  refundRequest?: RefundRequest | null;
 }
 
 export interface ChatMessage {

@@ -11,6 +11,7 @@ import {
   MessageSquareWarning,
   Package,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   ShoppingBag,
@@ -19,7 +20,7 @@ import {
 import { apiRequest } from '../lib/api';
 import { configureAnalytics } from '../lib/analytics';
 import { useAuth } from '../context/AuthContext';
-import type { AuthUser } from '../types/marketplace';
+import type { AuthUser, RefundRequest } from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { getFirstName, useLoginGreeting } from '../utils/greeting';
@@ -31,6 +32,7 @@ type AdminTab =
   | 'products'
   | 'promotions'
   | 'orders'
+  | 'refunds'
   | 'complaints';
 
 type SellerFilter = 'all' | 'needs_review' | 'approved' | 'other';
@@ -46,6 +48,7 @@ const VALID_TABS: AdminTab[] = [
   'products',
   'promotions',
   'orders',
+  'refunds',
   'complaints',
 ];
 
@@ -82,6 +85,10 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   const [promotionsList, setPromotionsList] = useState<any[]>([]);
   const [ordersList, setOrdersList] = useState<any[]>([]);
   const [complaintsList, setComplaintsList] = useState<any[]>([]);
+  const [refundsList, setRefundsList] = useState<RefundRequest[]>([]);
+  const [adminRefundNotes, setAdminRefundNotes] = useState<Record<number, string>>({});
+  const [adminManualRefs, setAdminManualRefs] = useState<Record<number, string>>({});
+  const [busyAdminRefundId, setBusyAdminRefundId] = useState<number | null>(null);
   const [orderSearch, setOrderSearch] = useState('');
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newCategoryDesc, setNewCategoryDesc] = useState('');
@@ -141,6 +148,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
         promotions: any[];
         orders: any[];
         complaints: any[];
+        refunds?: RefundRequest[];
       }>(`/api/admin/bootstrap${qs}`);
 
       setOverview(boot.overview || null);
@@ -167,6 +175,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       setPromotionsList(boot.promotions || []);
       setOrdersList(boot.orders || []);
       setComplaintsList(boot.complaints || []);
+      setRefundsList(boot.refunds || []);
     } catch (err: any) {
       if (!options.preserveBanner) {
         showError(err?.message || 'Unable to load admin records. Tap Refresh Data to try again.');
@@ -265,6 +274,31 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     }
   };
 
+  const handleAdminRefundDecision = async (
+    refundId: number,
+    decision: 'mark_review' | 'approve' | 'reject' | 'complete_manual'
+  ) => {
+    const adminDecisionNote = (adminRefundNotes[refundId] || '').trim();
+    const manualRefundReference = (adminManualRefs[refundId] || '').trim();
+    if ((decision === 'approve' || decision === 'reject') && adminDecisionNote.length < 10) {
+      showError('Please provide an admin decision note (at least 10 characters) explaining your ruling.');
+      return;
+    }
+    setBusyAdminRefundId(refundId);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/admin/refunds/${refundId}/decide`, {
+        method: 'POST',
+        body: { decision, adminDecisionNote, manualRefundReference },
+      });
+      showSuccess(res.message);
+      await loadAdminData({ preserveBanner: true });
+    } catch (err: any) {
+      showError(err?.message || 'Could not record refund arbitration decision.');
+    } finally {
+      setBusyAdminRefundId(null);
+    }
+  };
+
   const handleAdminSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
@@ -357,6 +391,22 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     return true;
   });
 
+  const openRefundsCount = refundsList.filter(
+    (r) => !['Refunded', 'Admin Rejected', 'Cancelled'].includes(r.stage)
+  ).length;
+
+  const sortedRefunds = [...refundsList].sort((a, b) => {
+    const rank = (stage: string) => {
+      if (stage === 'Disputed') return 0;
+      if (stage === 'Under Admin Review') return 1;
+      if (stage === 'Seller Approved') return 2;
+      if (stage === 'Requested' || stage === 'Under Seller Review') return 3;
+      if (stage === 'Processing Paystack Refund' || stage === 'Admin Approved') return 4;
+      return 5;
+    };
+    return rank(a.stage) - rank(b.stage);
+  });
+
   const tabs: Array<{ id: AdminTab; label: string; badge?: number; icon: React.ReactNode }> = [
     { id: 'overview', label: 'Overview & Logs', icon: <BarChart3 className="w-4 h-4" /> },
     {
@@ -369,6 +419,12 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     { id: 'products', label: 'Products & Categories', icon: <ShoppingBag className="w-4 h-4" /> },
     { id: 'promotions', label: 'Promotions', icon: <Megaphone className="w-4 h-4" /> },
     { id: 'orders', label: 'Orders & Payments', icon: <Package className="w-4 h-4" /> },
+    {
+      id: 'refunds',
+      label: 'Refund Arbitration',
+      badge: openRefundsCount,
+      icon: <RotateCcw className="w-4 h-4" />,
+    },
     { id: 'complaints', label: 'Complaints', icon: <MessageSquareWarning className="w-4 h-4" /> },
   ];
 
@@ -496,11 +552,48 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
               </p>
             </div>
             <div className="col-span-2 md:col-span-1 bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
-              <p className="text-[11px] sm:text-xs text-slate-500">Confirmed Payment Volume</p>
+              <p className="text-[11px] sm:text-xs text-slate-500">Confirmed Volume</p>
               <p className="text-lg sm:text-xl font-mono font-bold text-emerald-700 tabular-nums mt-1">
                 GHS {Number(overview.counts.confirmedPaymentVolume || 0).toFixed(2)}
               </p>
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 sm:gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+              <p className="text-[11px] sm:text-xs text-slate-500">Online Checkout Volume</p>
+              <p className="text-lg sm:text-xl font-mono font-bold text-emerald-700 tabular-nums mt-1">
+                GHS {Number(overview.counts.paystackConfirmedVolume || 0).toFixed(2)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+              <p className="text-[11px] sm:text-xs text-slate-500">10% Platform Revenue</p>
+              <p className="text-lg sm:text-xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
+                GHS {Number(overview.counts.platformCommissionTotal || 0).toFixed(2)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+              <p className="text-[11px] sm:text-xs text-slate-500">Auto-Payout Linked Sellers</p>
+              <p className="text-lg sm:text-xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
+                {overview.counts.paystackLinkedSellers || 0} / {overview.counts.totalSellers}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+              <p className="text-[11px] sm:text-xs text-slate-500">Agreement Signed</p>
+              <p className="text-lg sm:text-xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
+                {overview.counts.agreementAcceptedSellers || 0} / {overview.counts.totalSellers}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTab('refunds')}
+              className="col-span-2 md:col-span-1 text-left bg-white border border-red-200 hover:border-red-400 rounded-xl p-3.5 sm:p-4 transition-colors"
+            >
+              <p className="text-[11px] sm:text-xs text-slate-500">Disputed / Open Refunds</p>
+              <p className="text-lg sm:text-xl font-mono font-bold text-red-700 tabular-nums mt-1">
+                {overview.counts.disputedRefundRequests || 0} / {overview.counts.pendingRefundRequests || 0}
+              </p>
+            </button>
           </div>
 
           {/* Platform Configuration */}
@@ -508,7 +601,22 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
             <h2 className="font-display text-base font-bold text-[#0B1F3A]">
               Platform & Security Configuration
             </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                <p className="font-bold text-[#0B1F3A]">Automated Split Settlement (GHS)</p>
+                <p className="text-slate-600">
+                  Online Payment Gateway:{' '}
+                  <strong className={overview.settings.paystackConfigured ? 'text-emerald-700' : 'text-amber-700'}>
+                    {overview.settings.paystackConfigured
+                      ? 'Active (Server Gateway & Callback Verification Ready)'
+                      : 'Pending (Configure Payment Gateway Secret Key in .env)'}
+                  </strong>
+                </p>
+                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold tabular-nums">
+                  Flat Fee: {overview.settings.platformFeePercent ?? 10}% Platform / 90% Seller
+                </div>
+              </div>
+
               <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
                 <p className="font-bold text-[#0B1F3A]">Seller-Controlled Promotions Policy</p>
                 <p className="text-slate-600">
@@ -889,6 +997,30 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                           Address: {s.physicalAddress || 'Not provided yet'}{' '}
                           {s.locationCity ? `(${s.locationCity})` : ''}
                         </p>
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                              s.agreementAccepted
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {s.agreementAccepted
+                              ? `Agreement Signed (${s.agreementVersion || '10%'})`
+                              : 'Agreement Pending'}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                              s.paystackSubaccountCode
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {s.paystackSubaccountCode
+                              ? `Payout ID: ${s.paystackSubaccountCode}${s.paystackAccountName ? ` (${s.paystackAccountName})` : ''}`
+                              : 'No Payout Account'}
+                          </span>
+                        </div>
                       </div>
                     </div>
                     <span
@@ -1521,6 +1653,18 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                       Buyer: <strong>{getFirstName(o.buyerName)}</strong> → Seller:{' '}
                       <strong>{o.sellerBusinessName}</strong>
                     </p>
+                    <p className="text-slate-600">
+                      Gateway: <strong className="uppercase">{o.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}</strong> · 10% Fee:{' '}
+                      <span className="font-mono tabular-nums">
+                        GHS {Number(o.platformFeeAmount || 0).toFixed(2)}
+                      </span>
+                    </p>
+                    {(o.courierName || o.waybillNumber) && (
+                      <p className="text-slate-500">
+                        Courier: {o.courierName || '—'} · Waybill:{' '}
+                        <span className="font-mono">{o.waybillNumber || '—'}</span>
+                      </p>
+                    )}
                     <p className="text-slate-500">Order: {o.orderStatus}</p>
                     <p className="font-semibold text-[#F97316]">Payment: {o.paymentStatus}</p>
                   </div>
@@ -1535,7 +1679,10 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                       <th className="px-3 py-2.5 font-semibold">Reference</th>
                       <th className="px-3 py-2.5 font-semibold">Buyer</th>
                       <th className="px-3 py-2.5 font-semibold">Seller</th>
-                      <th className="px-3 py-2.5 font-semibold">Amount</th>
+                      <th className="px-3 py-2.5 font-semibold">Gross</th>
+                      <th className="px-3 py-2.5 font-semibold">10% Fee</th>
+                      <th className="px-3 py-2.5 font-semibold">Gateway</th>
+                      <th className="px-3 py-2.5 font-semibold">Courier / Waybill</th>
                       <th className="px-3 py-2.5 font-semibold">Order Status</th>
                       <th className="px-3 py-2.5 font-semibold">Payment Status</th>
                     </tr>
@@ -1551,6 +1698,22 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                         <td className="px-3 py-2.5 font-mono tabular-nums">
                           GHS {Number(o.totalAmount).toFixed(2)}
                         </td>
+                        <td className="px-3 py-2.5 font-mono tabular-nums text-slate-600">
+                          GHS {Number(o.platformFeeAmount || 0).toFixed(2)}
+                        </td>
+                        <td className="px-3 py-2.5 uppercase font-semibold">
+                          {o.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {o.courierName || o.waybillNumber ? (
+                            <span className="font-mono text-[11px]">
+                              {o.courierName || 'Courier'}
+                              {o.waybillNumber ? ` (${o.waybillNumber})` : ''}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
                         <td className="px-3 py-2.5">{o.orderStatus}</td>
                         <td className="px-3 py-2.5 font-semibold text-[#F97316]">
                           {o.paymentStatus}
@@ -1561,6 +1724,190 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                 </table>
               </div>
             </>
+          )}
+        </div>
+      )}
+
+      {/* STAGED REFUND ARBITRATION */}
+      {tab === 'refunds' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                Staged Refund Arbitration ({refundsList.length})
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Disputed and pending claims require valid evidence verification before automated gateway reversal or manual completion.
+              </p>
+            </div>
+          </div>
+
+          {sortedRefunds.length === 0 ? (
+            <p className="text-sm text-slate-500">No refund claims recorded yet.</p>
+          ) : (
+            <div className="space-y-4">
+              {sortedRefunds.map((rf) => {
+                const isBusy = busyAdminRefundId === rf.id;
+                const isFinal = ['Refunded', 'Admin Rejected', 'Cancelled'].includes(rf.stage);
+                return (
+                  <div
+                    key={rf.id}
+                    className={`p-4 border rounded-xl text-xs space-y-3 ${
+                      rf.stage === 'Disputed' ? 'border-red-300 bg-red-50/30' : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-mono text-sm font-bold text-[#0B1F3A]">
+                          Claim #{rf.id} · Order {rf.orderReference}
+                        </span>
+                        <span className="text-slate-600 ml-2">
+                          Buyer: <strong>{rf.buyerName}</strong> → Seller:{' '}
+                          <strong>{rf.sellerBusinessName}</strong>
+                        </span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded font-semibold text-[11px] ${
+                          rf.stage === 'Refunded' || rf.stage === 'Admin Approved'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : rf.stage === 'Disputed' || rf.stage === 'Admin Rejected'
+                              ? 'bg-red-100 text-red-800'
+                              : rf.stage === 'Cancelled'
+                                ? 'bg-slate-200 text-slate-700'
+                                : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {rf.stage === 'Processing Paystack Refund' ? 'Processing Online Refund' : rf.stage}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                      <div className="space-y-1">
+                        <p>
+                          <strong>Amount:</strong>{' '}
+                          <span className="font-mono font-bold tabular-nums">
+                            GHS {Number(rf.amountRequested).toFixed(2)}
+                          </span>{' '}
+                          (<span className="uppercase font-semibold">{rf.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}</span>)
+                        </p>
+                        <p>
+                          <strong>Reason Category:</strong> {rf.reasonCategory}
+                        </p>
+                        <p className="text-slate-700 break-words">
+                          <strong>Buyer Explanation:</strong> {rf.reasonDetails}
+                        </p>
+                        {rf.returnAccountDetails && (
+                          <p className="text-slate-700 break-words">
+                            <strong>Buyer Return Account:</strong> {rf.returnAccountDetails}
+                          </p>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {rf.sellerResponseNote && (
+                          <p className="text-slate-700 break-words">
+                            <strong>Seller Response:</strong> {rf.sellerResponseNote}
+                          </p>
+                        )}
+                        {rf.adminDecisionNote && (
+                          <p className="text-[#0B1F3A] break-words">
+                            <strong>Admin Ruling:</strong> {rf.adminDecisionNote}
+                          </p>
+                        )}
+                        {rf.paystackRefundId && (
+                          <p className="font-mono text-emerald-700">
+                            Online Refund ID: {rf.paystackRefundId}
+                            {rf.paystackRefundStatus ? ` (${rf.paystackRefundStatus})` : ''}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {rf.events && rf.events.length > 0 && (
+                      <div className="space-y-1 pl-2 border-l-2 border-slate-200">
+                        {rf.events.map((ev) => (
+                          <div key={ev.id} className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-600">
+                            <span>
+                              <strong className="text-[#0B1F3A]">{ev.stage}</strong>
+                              {ev.note ? ` — ${ev.note}` : ''}
+                            </span>
+                            <span className="text-slate-400 tabular-nums">
+                              {new Date(ev.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!isFinal && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <input
+                            type="text"
+                            value={adminRefundNotes[rf.id] || ''}
+                            onChange={(e) =>
+                              setAdminRefundNotes({ ...adminRefundNotes, [rf.id]: e.target.value })
+                            }
+                            placeholder="Admin arbitration ruling note (min 10 chars to approve/reject)..."
+                            className="px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                          />
+                          {(rf.paymentGateway || 'manual') === 'manual' && (
+                            <input
+                              type="text"
+                              value={adminManualRefs[rf.id] || ''}
+                              onChange={(e) =>
+                                setAdminManualRefs({ ...adminManualRefs, [rf.id]: e.target.value })
+                              }
+                              placeholder="Manual MoMo / Bank refund ref (for Mark Completed)"
+                              className="px-3 py-2 border border-slate-300 rounded-lg bg-white font-mono text-xs"
+                            />
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {rf.stage !== 'Under Admin Review' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleAdminRefundDecision(rf.id, 'mark_review')}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-60"
+                            >
+                              Mark Under Admin Review
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAdminRefundDecision(rf.id, 'approve')}
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold disabled:opacity-60"
+                          >
+                            {rf.paymentGateway === 'paystack'
+                              ? 'Approve & Execute Online Refund'
+                              : 'Approve Refund Claim'}
+                          </button>
+                          {(rf.paymentGateway || 'manual') === 'manual' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleAdminRefundDecision(rf.id, 'complete_manual')}
+                              className="px-3.5 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white font-semibold disabled:opacity-60"
+                            >
+                              Confirm Manual Refund Completed
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAdminRefundDecision(rf.id, 'reject')}
+                            className="px-3.5 py-1.5 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 font-semibold disabled:opacity-60"
+                          >
+                            Reject Claim
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
       )}

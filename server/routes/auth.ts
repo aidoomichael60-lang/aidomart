@@ -19,6 +19,7 @@ import {
 } from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, getPlatformSetting, requireAuth } from '../middleware.ts';
+import { SELLER_AGREEMENT_VERSION } from '../paystack.ts';
 
 export const authRouter = Router();
 
@@ -87,6 +88,17 @@ function formatSellerProfile(row: Record<string, any> | undefined) {
       bankBranch: row.bank_branch || '',
       bankInstructions: row.bank_instructions || '',
     },
+    paystackSubaccountCode: row.paystack_subaccount_code || '',
+    paystackSettlementBankCode: row.paystack_settlement_bank_code || '',
+    paystackSettlementAccountNumber: row.paystack_settlement_account_number || '',
+    paystackAccountName: row.paystack_account_name || '',
+    paystackSettlementType: row.paystack_settlement_type || '',
+    paystackVerified: Boolean(row.paystack_verified),
+    paystackLastSyncedAt: row.paystack_last_synced_at || null,
+    paystackError: row.paystack_error || null,
+    agreementAccepted: Boolean(row.agreement_accepted),
+    agreementVersion: row.agreement_version || '',
+    agreementAcceptedAt: row.agreement_accepted_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -332,6 +344,7 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
     let locationCity = '';
     let deliveryPickupNotes = '';
     let saveAsDraft = false;
+    let agreementAccepted = false;
 
     if (roleRaw === 'seller') {
       businessName = sanitizeText(req.body?.businessName, 140);
@@ -343,6 +356,7 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
       locationCity = sanitizeText(req.body?.locationCity, 100);
       deliveryPickupNotes = sanitizeText(req.body?.deliveryPickupNotes, 400);
       saveAsDraft = Boolean(req.body?.saveAsDraft);
+      agreementAccepted = Boolean(req.body?.agreementAccepted);
 
       if (!phone) {
         return res.status(400).json({ error: 'Telephone number is required for seller accounts.' });
@@ -355,9 +369,19 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
           error: 'Please provide your business description and physical address, or save as Draft.',
         });
       }
+      if (!saveAsDraft && !agreementAccepted) {
+        return res.status(400).json({
+          error:
+            'You must accept the AIDOOMART Seller Platform Agreement (10% platform commission, automated split payouts, and refund review rules) to submit your application.',
+        });
+      }
     }
 
     const passwordHash = hashPassword(password);
+    const clientIp = sanitizeText(
+      (req.headers['x-forwarded-for'] as string)?.split(',')[0] || req.ip || req.socket.remoteAddress || '',
+      80
+    );
     const tx = db.transaction(() => {
       const result = db
         .prepare(
@@ -370,13 +394,15 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
 
       if (roleRaw === 'seller') {
         const appStatus = saveAsDraft ? 'Draft' : 'Pending Review';
+        const acceptedAt = agreementAccepted ? new Date().toISOString() : null;
         const spRes = db
           .prepare(
             `INSERT INTO seller_profiles (
               user_id, legal_name, business_name, email, phone, description,
               categories_json, physical_address, location_city, delivery_pickup_notes,
-              application_status, verified_badge
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+              application_status, verified_badge,
+              agreement_accepted, agreement_version, agreement_accepted_at, agreement_accepted_ip
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
           )
           .run(
             userId,
@@ -389,18 +415,36 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
             physicalAddress,
             locationCity,
             deliveryPickupNotes,
-            appStatus
+            appStatus,
+            agreementAccepted ? 1 : 0,
+            agreementAccepted ? SELLER_AGREEMENT_VERSION : '',
+            acceptedAt,
+            agreementAccepted ? clientIp : ''
           );
 
+        const sellerProfileId = Number(spRes.lastInsertRowid);
         db.prepare(
           `INSERT INTO seller_audit_logs (seller_profile_id, actor_user_id, action, previous_status, new_status, verified_badge_state, physical_inspection_conducted, notes)
            VALUES (?, ?, 'Seller Registration Created', NULL, ?, 0, 0, ?)`
         ).run(
-          Number(spRes.lastInsertRowid),
+          sellerProfileId,
           userId,
           appStatus,
           saveAsDraft ? 'Saved as Draft during registration.' : 'Submitted seller application for admin review.'
         );
+
+        if (agreementAccepted) {
+          db.prepare(
+            `INSERT INTO seller_audit_logs (seller_profile_id, actor_user_id, action, previous_status, new_status, verified_badge_state, physical_inspection_conducted, notes)
+             VALUES (?, ?, 'Seller Agreement Accepted', ?, ?, 0, 0, ?)`
+          ).run(
+            sellerProfileId,
+            userId,
+            appStatus,
+            appStatus,
+            `Accepted Seller Platform Agreement v${SELLER_AGREEMENT_VERSION} (10% flat commission & online refund terms).`
+          );
+        }
       }
 
       return userId;

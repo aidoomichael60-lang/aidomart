@@ -13,6 +13,7 @@ import {
   requireAuth,
   requireRole,
 } from '../middleware.ts';
+import { createRefund, isPaystackConfigured, PLATFORM_FEE_PERCENT } from '../paystack.ts';
 
 export const adminRouter = Router();
 
@@ -28,10 +29,16 @@ function buildOverviewData() {
         (SELECT COUNT(*) FROM seller_profiles WHERE application_status = 'Draft') AS draftSellers,
         (SELECT COUNT(*) FROM seller_profiles WHERE application_status = 'Approved') AS approvedSellers,
         (SELECT COUNT(*) FROM seller_profiles WHERE verified_badge = 1) AS verifiedSellers,
+        (SELECT COUNT(*) FROM seller_profiles WHERE agreement_accepted = 1) AS agreementAcceptedSellers,
+        (SELECT COUNT(*) FROM seller_profiles WHERE paystack_subaccount_code != '' AND paystack_verified = 1) AS paystackLinkedSellers,
         (SELECT COUNT(*) FROM products WHERE published = 1 AND moderated_reason IS NULL) AS publishedProducts,
         (SELECT COUNT(*) FROM orders) AS totalOrders,
         (SELECT COALESCE(SUM(total_amount), 0) FROM orders WHERE order_status != 'Cancelled') AS totalOrderVolume,
         (SELECT COALESCE(SUM(amount_confirmed), 0) FROM payments WHERE status = 'Payment Confirmed') AS confirmedPaymentVolume,
+        (SELECT COALESCE(SUM(CASE WHEN platform_fee_amount > 0 THEN platform_fee_amount ELSE COALESCE(amount_confirmed, 0) * 0.10 END), 0) FROM payments WHERE status = 'Payment Confirmed') AS platformCommissionTotal,
+        (SELECT COALESCE(SUM(amount_confirmed), 0) FROM payments WHERE status = 'Payment Confirmed' AND payment_gateway = 'paystack') AS paystackConfirmedVolume,
+        (SELECT COUNT(*) FROM refund_requests WHERE stage IN ('Requested', 'Under Seller Review', 'Disputed', 'Under Admin Review', 'Processing Paystack Refund', 'Seller Approved', 'Admin Approved')) AS pendingRefundRequests,
+        (SELECT COUNT(*) FROM refund_requests WHERE stage IN ('Disputed', 'Under Admin Review')) AS disputedRefundRequests,
         (SELECT COUNT(*) FROM complaints WHERE status IN ('Open', 'Under Review')) AS openComplaints`
     )
     .get() as Record<string, number>;
@@ -71,6 +78,8 @@ function buildOverviewData() {
     activityLogs,
     settings: {
       brevoConfigured,
+      paystackConfigured: isPaystackConfigured(),
+      platformFeePercent: PLATFORM_FEE_PERCENT,
       promoCreatorPolicy,
       requireLoginEmailOtp,
       gaMeasurementId: storedGaId || envGaId || 'G-SDH8TNSES3',
@@ -168,12 +177,85 @@ function buildSellersData() {
       physicalInspectionNotes: row.physical_inspection_notes,
       reviewedByName: row.reviewed_by_name,
       reviewedAt: row.reviewed_at,
+      agreementAccepted: Boolean(row.agreement_accepted),
+      agreementVersion: row.agreement_version || '',
+      agreementAcceptedAt: row.agreement_accepted_at || null,
+      paystackSubaccountCode: row.paystack_subaccount_code || '',
+      paystackAccountName: row.paystack_account_name || '',
+      paystackSettlementType: row.paystack_settlement_type || '',
+      paystackVerified: Boolean(row.paystack_verified),
+      paystackLastSyncedAt: row.paystack_last_synced_at || null,
+      paystackError: row.paystack_error || null,
       documents,
       auditLogs,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   });
+}
+
+function buildRefundsData() {
+  const rows = db
+    .prepare(
+      `SELECT rr.*, u_b.full_name AS buyer_name, u_b.email AS buyer_email, u_b.phone AS buyer_phone,
+              sp.business_name AS seller_business_name, u_s.email AS seller_email,
+              p.payment_gateway, p.paystack_reference, p.status AS payment_status
+       FROM refund_requests rr
+       JOIN users u_b ON u_b.id = rr.buyer_id
+       JOIN users u_s ON u_s.id = rr.seller_id
+       JOIN seller_profiles sp ON sp.user_id = rr.seller_id
+       JOIN payments p ON p.id = rr.payment_id
+       ORDER BY
+         CASE rr.stage
+           WHEN 'Disputed' THEN 1
+           WHEN 'Under Admin Review' THEN 2
+           WHEN 'Requested' THEN 3
+           WHEN 'Under Seller Review' THEN 4
+           WHEN 'Seller Approved' THEN 5
+           WHEN 'Processing Paystack Refund' THEN 6
+           ELSE 7
+         END,
+         rr.updated_at DESC`
+    )
+    .all() as Record<string, any>[];
+
+  const eventStmt = db.prepare(
+    `SELECT re.id, re.stage, re.actor_role AS actorRole, COALESCE(u.full_name, 'System') AS actorName,
+            re.note, re.created_at AS createdAt
+     FROM refund_events re
+     LEFT JOIN users u ON u.id = re.actor_user_id
+     WHERE re.refund_request_id = ?
+     ORDER BY re.created_at DESC, re.id DESC`
+  );
+
+  return rows.map((r) => ({
+    id: r.id,
+    orderId: r.order_id,
+    orderReference: r.order_reference,
+    buyerName: r.buyer_name,
+    buyerEmail: r.buyer_email,
+    buyerPhone: r.buyer_phone || '',
+    sellerBusinessName: r.seller_business_name,
+    sellerEmail: r.seller_email,
+    amountRequested: Number(r.amount_requested),
+    reasonCategory: r.reason_category,
+    reasonDetails: r.reason_details,
+    returnAccountDetails: r.return_account_details || '',
+    stage: r.stage,
+    paymentGateway: r.payment_gateway || 'manual',
+    paystackReference: r.paystack_reference || null,
+    paymentStatus: r.payment_status,
+    sellerResponseNote: r.seller_response_note || '',
+    sellerRespondedAt: r.seller_responded_at || null,
+    adminDecisionNote: r.admin_decision_note || '',
+    adminDecidedAt: r.admin_decided_at || null,
+    paystackRefundId: r.paystack_refund_id || null,
+    paystackRefundStatus: r.paystack_refund_status || null,
+    refundedAt: r.refunded_at || null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    events: eventStmt.all(r.id),
+  }));
 }
 
 adminRouter.get('/bootstrap', (req: Request, res: Response) => {
@@ -220,8 +302,12 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
   let orderSql = `
     SELECT o.id, o.order_reference AS orderReference, o.buyer_name AS buyerName, o.buyer_email AS buyerEmail,
            o.total_amount AS totalAmount, o.order_status AS orderStatus, o.fulfillment_method AS fulfillmentMethod,
+           o.courier_name AS courierName, o.waybill_number AS waybillNumber,
            o.created_at AS createdAt, sp.business_name AS sellerBusinessName,
-           p.status AS paymentStatus, p.amount_reported AS amountReported, p.amount_confirmed AS amountConfirmed,
+           p.status AS paymentStatus, p.payment_gateway AS paymentGateway,
+           p.paystack_reference AS paystackReference, p.platform_fee_amount AS platformFeeAmount,
+           p.seller_payout_amount AS sellerPayoutAmount,
+           p.amount_reported AS amountReported, p.amount_confirmed AS amountConfirmed,
            p.transaction_reference AS transactionReference
     FROM orders o
     JOIN seller_profiles sp ON sp.user_id = o.seller_id
@@ -252,6 +338,8 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     )
     .all();
 
+  const refunds = buildRefundsData();
+
   return res.json({
     overview,
     sellers,
@@ -261,6 +349,7 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     promotions,
     orders,
     complaints,
+    refunds,
   });
 });
 
@@ -600,8 +689,12 @@ adminRouter.get('/orders', (req: Request, res: Response) => {
   let sql = `
     SELECT o.id, o.order_reference AS orderReference, o.buyer_name AS buyerName, o.buyer_email AS buyerEmail,
            o.total_amount AS totalAmount, o.order_status AS orderStatus, o.fulfillment_method AS fulfillmentMethod,
+           o.courier_name AS courierName, o.waybill_number AS waybillNumber,
            o.created_at AS createdAt, sp.business_name AS sellerBusinessName,
-           p.status AS paymentStatus, p.amount_reported AS amountReported, p.amount_confirmed AS amountConfirmed,
+           p.status AS paymentStatus, p.payment_gateway AS paymentGateway,
+           p.paystack_reference AS paystackReference, p.platform_fee_amount AS platformFeeAmount,
+           p.seller_payout_amount AS sellerPayoutAmount,
+           p.amount_reported AS amountReported, p.amount_confirmed AS amountConfirmed,
            p.transaction_reference AS transactionReference
     FROM orders o
     JOIN seller_profiles sp ON sp.user_id = o.seller_id
@@ -615,6 +708,323 @@ adminRouter.get('/orders', (req: Request, res: Response) => {
   sql += ` ORDER BY o.created_at DESC LIMIT 100`;
   const orders = db.prepare(sql).all(...params);
   return res.json({ orders });
+});
+
+adminRouter.get('/refunds', (_req: Request, res: Response) => {
+  return res.json({ refunds: buildRefundsData() });
+});
+
+adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response) => {
+  const admin = req.authUser!;
+  const refundId = parsePositiveIntId(req.params.refundId);
+  if (!refundId) {
+    return res.status(400).json({ error: 'Invalid refund request ID.' });
+  }
+
+  const decision = sanitizeText(req.body?.decision, 30);
+  const adminDecisionNote = sanitizeText(req.body?.adminDecisionNote, 800);
+  const manualRefundReference = sanitizeText(req.body?.manualRefundReference, 100);
+
+  if (!['mark_review', 'approve', 'reject', 'complete_manual'].includes(decision)) {
+    return res.status(400).json({ error: 'Invalid admin refund decision.' });
+  }
+  if ((decision === 'approve' || decision === 'reject') && adminDecisionNote.length < 10) {
+    return res.status(400).json({
+      error: 'Please enter an Administrator decision note (at least 10 characters) for audit records.',
+    });
+  }
+
+  const row = db
+    .prepare(
+      `SELECT rr.*, p.payment_gateway, p.paystack_reference, p.amount_confirmed, p.status AS payment_status,
+              u_b.email AS buyer_email, u_b.full_name AS buyer_name,
+              u_s.email AS seller_email, sp.business_name
+       FROM refund_requests rr
+       JOIN payments p ON p.id = rr.payment_id
+       JOIN users u_b ON u_b.id = rr.buyer_id
+       JOIN users u_s ON u_s.id = rr.seller_id
+       JOIN seller_profiles sp ON sp.user_id = rr.seller_id
+       WHERE rr.id = ?`
+    )
+    .get(refundId) as Record<string, any> | undefined;
+
+  if (!row) {
+    return res.status(404).json({ error: 'Refund request not found.' });
+  }
+  if (['Refunded', 'Cancelled', 'Admin Rejected'].includes(row.stage)) {
+    return res.status(400).json({
+      error: `This refund request is already finalized at stage "${row.stage}".`,
+    });
+  }
+
+  const baseUrl = getAppBaseUrl(req);
+
+  if (decision === 'mark_review') {
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE refund_requests SET stage = 'Under Admin Review', admin_decision_note = ?, updated_at = datetime('now') WHERE id = ?`
+      ).run(adminDecisionNote || 'Escalated to Administrator review.', refundId);
+      db.prepare(
+        `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+         VALUES (?, 'Under Admin Review', ?, 'admin', ?)`
+      ).run(refundId, admin.id, adminDecisionNote || 'Administrator opened review.');
+    })();
+    return res.json({ message: 'Refund moved to Under Admin Review.', stage: 'Under Admin Review' });
+  }
+
+  if (decision === 'reject') {
+    const restoredPaymentStatus =
+      row.amount_confirmed !== null && Number(row.amount_confirmed) > 0
+        ? 'Payment Confirmed'
+        : 'Payment Reported — Awaiting Seller Verification';
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE refund_requests
+         SET stage = 'Admin Rejected', admin_decision_note = ?, admin_decided_by = ?, admin_decided_at = datetime('now'),
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(adminDecisionNote, admin.id, refundId);
+
+      db.prepare(
+        `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+         VALUES (?, 'Admin Rejected', ?, 'admin', ?)`
+      ).run(refundId, admin.id, adminDecisionNote);
+
+      db.prepare(`UPDATE payments SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        restoredPaymentStatus,
+        row.payment_id
+      );
+
+      db.prepare(
+        `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+         VALUES (?, 'Admin Rejected Refund Claim', ?, ?, ?)`
+      ).run(row.payment_id, restoredPaymentStatus, admin.id, adminDecisionNote);
+
+      createNotification({
+        userId: row.buyer_id,
+        title: `Refund Claim Closed: ${row.order_reference}`,
+        message: `Administrator reviewed and declined your refund request for ${row.order_reference}: ${adminDecisionNote}`,
+        link: `/buyer-dashboard/orders/${row.order_id}`,
+        type: 'refund_rejected',
+      });
+
+      createNotification({
+        userId: row.seller_id,
+        title: `Refund Claim Rejected by Admin: ${row.order_reference}`,
+        message: `Admin rejected the refund claim on ${row.order_reference}. Payment status restored.`,
+        link: `/seller-dashboard?tab=orders`,
+        type: 'refund_rejected',
+      });
+
+      recordActivityLog({
+        actorUserId: admin.id,
+        actorEmail: admin.email,
+        actorRole: 'admin',
+        eventType: 'admin_refund_rejected',
+        summary: `Admin rejected refund for ${row.order_reference} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+        details: adminDecisionNote,
+      });
+    })();
+
+    await sendTransactionalEmail({
+      toEmail: row.buyer_email,
+      toName: row.buyer_name,
+      subject: `Refund Review Update for Order ${row.order_reference}`,
+      eventType: 'buyer_refund_rejected',
+      headline: `Refund Claim Declined: ${row.order_reference}`,
+      bodyHtml: `
+        <p>Hello ${escapeHtml(row.buyer_name)},</p>
+        <p>An AIDOOMART Administrator completed review of your refund claim for order <strong>${escapeHtml(
+          row.order_reference
+        )}</strong>.</p>
+        <p><strong>Outcome:</strong> Declined</p>
+        <p><strong>Administrator Reasoning:</strong> ${escapeHtml(adminDecisionNote)}</p>
+      `,
+      ctaLabel: 'View Order Details',
+      ctaUrl: `${baseUrl}/buyer-dashboard/orders/${row.order_id}`,
+    }).catch(() => {});
+
+    return res.json({ message: 'Refund claim rejected and payment status restored.', stage: 'Admin Rejected' });
+  }
+
+  // Approve (or complete_manual)
+  if (row.payment_gateway === 'paystack' && row.paystack_reference) {
+    if (!isPaystackConfigured()) {
+      return res.status(503).json({
+        error: 'Online payment gateway is not configured on the server to process automatic refunds.',
+      });
+    }
+    try {
+      const psRefund = await createRefund({
+        transactionReference: row.paystack_reference,
+        amountGhs: Number(row.amount_requested),
+        customerNote: `AIDOOMART Admin approved refund for ${row.order_reference}`,
+        merchantNote: adminDecisionNote,
+      });
+
+      const isImmediateProcessed = psRefund.status === 'processed';
+      const nextStage = isImmediateProcessed ? 'Refunded' : 'Processing Paystack Refund';
+      const nextPaymentStatus = isImmediateProcessed ? 'Refunded' : 'Refund Pending';
+
+      db.transaction(() => {
+        db.prepare(
+          `UPDATE refund_requests
+           SET stage = ?, admin_decision_note = ?, admin_decided_by = ?, admin_decided_at = datetime('now'),
+               paystack_refund_id = ?, paystack_refund_status = ?,
+               refunded_at = CASE WHEN ? = 'Refunded' THEN datetime('now') ELSE refunded_at END,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(
+          nextStage,
+          adminDecisionNote,
+          admin.id,
+          String(psRefund.id || ''),
+          psRefund.status,
+          nextStage,
+          refundId
+        );
+
+        db.prepare(
+          `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+           VALUES (?, 'Admin Approved', ?, 'admin', ?)`
+        ).run(refundId, admin.id, adminDecisionNote);
+
+        db.prepare(
+          `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+           VALUES (?, ?, ?, 'system', ?)`
+        ).run(
+          refundId,
+          nextStage,
+          admin.id,
+          `Online refund executed (ID: ${psRefund.id || 'pending'}, Status: ${psRefund.status}).`
+        );
+
+        db.prepare(
+          `UPDATE payments
+           SET status = ?, paystack_refund_id = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(nextPaymentStatus, String(psRefund.id || ''), admin.id, row.payment_id);
+
+        db.prepare(
+          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+           VALUES (?, 'Admin Approved Online Refund', ?, ?, ?)`
+        ).run(row.payment_id, nextPaymentStatus, admin.id, `${adminDecisionNote} (Gateway: ${psRefund.status})`);
+
+        createNotification({
+          userId: row.buyer_id,
+          title: `Refund ${isImmediateProcessed ? 'Completed' : 'Approved'}: ${row.order_reference}`,
+          message: `Administrator approved your online refund of GHS ${Number(row.amount_requested).toFixed(2)}.`,
+          link: `/buyer-dashboard/orders/${row.order_id}`,
+          type: 'refund_update',
+        });
+
+        createNotification({
+          userId: row.seller_id,
+          title: `Admin Approved Refund: ${row.order_reference}`,
+          message: `Administrator approved refund of GHS ${Number(row.amount_requested).toFixed(2)}: ${adminDecisionNote}`,
+          link: `/seller-dashboard?tab=orders`,
+          type: 'refund_update',
+        });
+
+        recordActivityLog({
+          actorUserId: admin.id,
+          actorEmail: admin.email,
+          actorRole: 'admin',
+          eventType: 'admin_refund_approved_online',
+          summary: `Admin executed online refund for ${row.order_reference} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+          details: `Status: ${psRefund.status} | ${adminDecisionNote}`,
+        });
+      })();
+
+      await sendTransactionalEmail({
+        toEmail: row.buyer_email,
+        toName: row.buyer_name,
+        subject: `Refund Approved by Administrator — ${row.order_reference}`,
+        eventType: 'buyer_admin_refund_approved',
+        headline: `Refund Approved: ${row.order_reference}`,
+        bodyHtml: `
+          <p>Hello ${escapeHtml(row.buyer_name)},</p>
+          <p>An AIDOOMART Administrator approved your refund for order <strong>${escapeHtml(
+            row.order_reference
+          )}</strong> (<strong>GHS ${Number(row.amount_requested).toFixed(2)}</strong>) back to your original payment method.</p>
+          <p><strong>Status:</strong> ${escapeHtml(isImmediateProcessed ? 'Refunded' : 'Processing Online Refund')}</p>
+          <p><strong>Administrator Note:</strong> ${escapeHtml(adminDecisionNote)}</p>
+        `,
+        ctaLabel: 'View Order Details',
+        ctaUrl: `${baseUrl}/buyer-dashboard/orders/${row.order_id}`,
+      }).catch(() => {});
+
+      return res.json({
+        message: isImmediateProcessed
+          ? 'Refund approved by Admin and settled automatically.'
+          : 'Refund approved by Admin and queued for automated settlement.',
+        stage: nextStage,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        error: err?.message || 'Online refund request failed.',
+      });
+    }
+  }
+
+  // Manual order approval / completion
+  const hasRef = manualRefundReference.length >= 4;
+  const nextStage = decision === 'complete_manual' || hasRef ? 'Refunded' : 'Admin Approved';
+  const nextPayStatus = nextStage === 'Refunded' ? 'Refunded' : 'Refund Pending';
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE refund_requests
+       SET stage = ?, admin_decision_note = ?, admin_decided_by = ?, admin_decided_at = datetime('now'),
+           refunded_at = CASE WHEN ? = 'Refunded' THEN datetime('now') ELSE refunded_at END,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      nextStage,
+      [adminDecisionNote, hasRef ? `Return Ref: ${manualRefundReference}` : ''].filter(Boolean).join(' | '),
+      admin.id,
+      nextStage,
+      refundId
+    );
+
+    db.prepare(
+      `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+       VALUES (?, ?, ?, 'admin', ?)`
+    ).run(
+      refundId,
+      nextStage,
+      admin.id,
+      hasRef ? `${adminDecisionNote} (Transfer Ref: ${manualRefundReference})` : adminDecisionNote
+    );
+
+    db.prepare(
+      `UPDATE payments SET status = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
+    ).run(nextPayStatus, admin.id, row.payment_id);
+
+    db.prepare(
+      `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+       VALUES (?, 'Admin Refund Ruling', ?, ?, ?)`
+    ).run(row.payment_id, nextPayStatus, admin.id, adminDecisionNote);
+
+    createNotification({
+      userId: row.buyer_id,
+      title: `Refund ${nextStage}: ${row.order_reference}`,
+      message: `Administrator ruling on ${row.order_reference}: ${nextStage}.`,
+      link: `/buyer-dashboard/orders/${row.order_id}`,
+      type: 'refund_update',
+    });
+
+    createNotification({
+      userId: row.seller_id,
+      title: `Admin Refund Decision: ${row.order_reference}`,
+      message: `Administrator marked refund for ${row.order_reference} as ${nextStage}: ${adminDecisionNote}`,
+      link: `/seller-dashboard?tab=orders`,
+      type: 'refund_update',
+    });
+  })();
+
+  return res.json({ message: `Refund updated to ${nextStage}.`, stage: nextStage });
 });
 
 adminRouter.get('/complaints', (_req: Request, res: Response) => {

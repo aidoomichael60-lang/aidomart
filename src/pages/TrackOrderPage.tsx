@@ -30,7 +30,11 @@ interface TrackedOrderResult {
   trackingLocation: string;
   trackingNote: string;
   estimatedDelivery: string;
+  courierName: string;
+  waybillNumber: string;
   courierContact: string;
+  deliveryConfirmedBy: string | null;
+  deliveryConfirmedAt: string | null;
   createdAt: string;
   updatedAt: string;
   seller: {
@@ -267,10 +271,27 @@ export function TrackOrderPage({ initialQuery, onNavigate }: TrackOrderPageProps
                   <span>ETA: {result.estimatedDelivery}</span>
                 </p>
               )}
+              {result.courierName && (
+                <p className="text-slate-700">
+                  <strong>Courier / Carrier:</strong> {result.courierName}
+                </p>
+              )}
+              {result.waybillNumber && (
+                <p className="text-slate-700">
+                  <strong>Waybill / Tracking #:</strong>{' '}
+                  <span className="font-mono font-semibold text-[#0B1F3A]">{result.waybillNumber}</span>
+                </p>
+              )}
               {result.courierContact && (
                 <p className="text-slate-700 flex items-center gap-1">
                   <Phone className="w-3.5 h-3.5 text-[#F97316] shrink-0" />
-                  <span>Rider / Courier: {result.courierContact}</span>
+                  <span>Rider Contact: {result.courierContact}</span>
+                </p>
+              )}
+              {result.deliveryConfirmedAt && (
+                <p className="text-emerald-700 font-semibold">
+                  Delivery Confirmed ({result.deliveryConfirmedBy === 'buyer' ? 'Verified by Buyer' : 'Verified with Buyer PIN'}) on{' '}
+                  <span className="tabular-nums">{new Date(result.deliveryConfirmedAt).toLocaleString()}</span>
                 </p>
               )}
               {result.trackingNote && (
@@ -364,6 +385,17 @@ export function TrackOrderPage({ initialQuery, onNavigate }: TrackOrderPageProps
                           {ev.stage}
                           {ev.location ? ` · ${ev.location}` : ''}
                         </p>
+                        {(ev.courierName || ev.waybillNumber) && (
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {ev.courierName ? `Courier: ${ev.courierName}` : ''}
+                            {ev.courierName && ev.waybillNumber ? ' · ' : ''}
+                            {ev.waybillNumber ? (
+                              <span>
+                                Waybill: <span className="font-mono font-semibold">{ev.waybillNumber}</span>
+                              </span>
+                            ) : null}
+                          </p>
+                        )}
                         {ev.note && <p className="text-slate-600 mt-0.5 break-words">{ev.note}</p>}
                       </div>
                     </div>

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Lock, Tag, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CreditCard, Lock, Tag, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { trackBeginCheckout, trackPurchase } from '../lib/analytics';
 import { useAuth } from '../context/AuthContext';
@@ -80,8 +80,16 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [payingOrderId, setPayingOrderId] = useState<number | null>(null);
+  const [paystackError, setPaystackError] = useState('');
   const [createdOrders, setCreatedOrders] = useState<
-    Array<{ orderId: number; orderReference: string; sellerBusinessName: string; totalAmount: number }>
+    Array<{
+      orderId: number;
+      orderReference: string;
+      sellerBusinessName: string;
+      totalAmount: number;
+      paystackReady?: boolean;
+    }>
   >([]);
 
   const sellerGroups = useMemo(() => {
@@ -224,6 +232,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
           orderReference: string;
           sellerBusinessName: string;
           totalAmount: number;
+          paystackReady?: boolean;
         }>;
       }>('/api/orders/checkout', {
         method: 'POST',
@@ -264,6 +273,24 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
     }
   };
 
+  const handlePayWithPaystack = async (orderId: number) => {
+    setPaystackError('');
+    setPayingOrderId(orderId);
+    try {
+      const res = await apiRequest<{
+        authorizationUrl: string;
+        reference: string;
+      }>('/api/payments/paystack/initialize', {
+        method: 'POST',
+        body: { orderId },
+      });
+      window.location.href = res.authorizationUrl;
+    } catch (err: any) {
+      setPaystackError(err?.message || 'Unable to start online checkout.');
+      setPayingOrderId(null);
+    }
+  };
+
   if (createdOrders.length > 0) {
     return (
       <div className="max-w-2xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
@@ -275,10 +302,16 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                 Order Placed Successfully
               </h1>
               <p className="text-xs sm:text-sm text-slate-600">
-                Your order(s) have been saved with short, Mobile Money–ready tracking codes.
+                Your order(s) are confirmed with unique tracking codes. Pay online instantly via Secure Checkout or view seller payment details.
               </p>
             </div>
           </div>
+
+          {paystackError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              {paystackError}
+            </div>
+          )}
 
           <div className="space-y-3">
             {createdOrders.map((ord) => (
@@ -296,12 +329,27 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
+                  {ord.paystackReady && (
+                    <button
+                      type="button"
+                      disabled={payingOrderId === ord.orderId}
+                      onClick={() => handlePayWithPaystack(ord.orderId)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+                    >
+                      <CreditCard className="w-3.5 h-3.5" />
+                      <span>
+                        {payingOrderId === ord.orderId
+                          ? 'Connecting Checkout...'
+                          : 'Pay Online Now (Card / MoMo)'}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onNavigate(`/buyer-dashboard/orders/${ord.orderId}`)}
                     className="px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold whitespace-nowrap"
                   >
-                    Payment Instructions
+                    Order Details
                   </button>
                   <button
                     type="button"
@@ -316,7 +364,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
           </div>
 
           <p className="text-xs text-slate-600">
-            Enter the short 8-character code above in the Mobile Money or Bank Transfer reference field when paying each seller, then click <strong>I Have Made Payment</strong> on your order page.
+            For online-enabled sellers, your Card or Mobile Money payment automatically settles 90% to the seller and 10% platform fee in GHS. For manual bank or Mobile Money transfers, open <strong>Order Details</strong> and use the 8-character code as your payment reference.
           </p>
         </div>
       </div>
@@ -475,7 +523,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
           {sellerGroups.length > 1 && (
             <div className="p-3.5 rounded-lg bg-orange-50 border border-orange-200 text-xs text-slate-800 break-words">
-              Your cart includes items from <strong>{sellerGroups.length} different sellers</strong>. AIDOOMART will create a separate seller-specific order and unique reference for each seller so you can pay each seller directly with no automated payment splitting.
+              Your cart includes items from <strong>{sellerGroups.length} different sellers</strong>. AIDOOMART will create a separate seller-specific order and unique tracking code for each seller so online checkout automatically routes 90% to each verified seller (with 10% platform commission) or provides direct transfer instructions if a seller only accepts manual payment.
             </div>
           )}
         </div>

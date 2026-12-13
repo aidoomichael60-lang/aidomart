@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { db } from '../db.ts';
 import { createRateLimiter, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { evaluateCartPromotions, normalizePromoCodesInput } from '../promoEngine.ts';
+import { isPaystackConfigured } from '../paystack.ts';
 
 export const marketplaceRouter = Router();
 
@@ -604,6 +605,8 @@ marketplaceRouter.get('/sellers', (req: Request, res: Response) => {
            sp.business_photos_json AS businessPhotosJson,
            sp.verified_badge AS verifiedBadge, sp.phone,
            sp.momo_enabled AS momoEnabled, sp.bank_enabled AS bankEnabled,
+           sp.paystack_subaccount_code AS paystackSubaccountCode,
+           sp.agreement_accepted AS agreementAccepted,
            (SELECT COUNT(*)
             FROM products p
             WHERE p.seller_id = sp.user_id
@@ -656,6 +659,7 @@ marketplaceRouter.get('/sellers', (req: Request, res: Response) => {
       phone: s.phone,
       momoEnabled: Boolean(s.momoEnabled),
       bankEnabled: Boolean(s.bankEnabled),
+      paystackEnabled: Boolean(isPaystackConfigured() && s.paystackSubaccountCode && s.agreementAccepted),
       productCount: Number(s.productCount || 0),
       previewProducts,
     };
@@ -675,7 +679,7 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
       `SELECT sp.id, sp.user_id, sp.business_name, sp.email, sp.phone, sp.description,
               sp.categories_json, sp.location_city, sp.delivery_pickup_notes,
               sp.storefront_image, sp.business_photos_json, sp.verified_badge,
-              sp.momo_enabled, sp.bank_enabled, sp.created_at
+              sp.momo_enabled, sp.bank_enabled, sp.paystack_subaccount_code, sp.agreement_accepted, sp.created_at
        FROM seller_profiles sp
        JOIN users u ON u.id = sp.user_id
        WHERE sp.user_id = ? AND sp.application_status = 'Approved' AND u.account_status = 'Active'`
@@ -709,6 +713,7 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
       verifiedBadge: Boolean(sp.verified_badge),
       momoEnabled: Boolean(sp.momo_enabled),
       bankEnabled: Boolean(sp.bank_enabled),
+      paystackEnabled: Boolean(isPaystackConfigured() && sp.paystack_subaccount_code && sp.agreement_accepted),
       createdAt: sp.created_at,
     },
     products,
@@ -775,7 +780,8 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
     .prepare(
       `SELECT o.id, o.order_reference, o.fulfillment_method, o.order_status,
               o.tracking_stage, o.tracking_location, o.tracking_note,
-              o.estimated_delivery, o.courier_contact,
+              o.estimated_delivery, o.courier_contact, o.courier_name, o.waybill_number,
+              o.delivery_confirmed_by, o.delivery_confirmed_at,
               o.created_at, o.updated_at,
               sp.user_id AS seller_user_id, sp.business_name AS seller_business_name,
               sp.verified_badge AS seller_verified_badge, sp.location_city AS seller_location_city,
@@ -804,7 +810,8 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
 
   const trackingEvents = db
     .prepare(
-      `SELECT ote.id, ote.stage, ote.location, ote.note, u.role AS actorRole, ote.created_at AS createdAt
+      `SELECT ote.id, ote.stage, ote.location, ote.note, ote.courier_name AS courierName,
+              ote.waybill_number AS waybillNumber, u.role AS actorRole, ote.created_at AS createdAt
        FROM order_tracking_events ote
        JOIN users u ON u.id = ote.actor_user_id
        WHERE ote.order_id = ?
@@ -823,6 +830,10 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
       trackingNote: order.tracking_note || '',
       estimatedDelivery: order.estimated_delivery || '',
       courierContact: order.courier_contact || '',
+      courierName: order.courier_name || '',
+      waybillNumber: order.waybill_number || '',
+      deliveryConfirmedBy: order.delivery_confirmed_by || '',
+      deliveryConfirmedAt: order.delivery_confirmed_at || null,
       createdAt: order.created_at,
       updatedAt: order.updated_at,
       seller: {

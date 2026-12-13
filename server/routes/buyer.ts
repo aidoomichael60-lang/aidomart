@@ -3,13 +3,20 @@ import type { Request, Response } from 'express';
 import crypto from 'node:crypto';
 import { db, createNotification } from '../db.ts';
 import { escapeHtml, generateOrderReference, parsePositiveIntId, sanitizeText } from '../security.ts';
-import { sendTransactionalEmail } from '../email.ts';
+import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
 import {
   evaluateCartPromotions,
   normalizePromoCodesInput,
   type EvaluatedCartItem,
 } from '../promoEngine.ts';
+import {
+  calculatePlatformSplit,
+  generateDeliveryPin,
+  isPaystackConfigured,
+  PLATFORM_FEE_PERCENT,
+  VALID_REFUND_REASONS,
+} from '../paystack.ts';
 
 export const buyerRouter = Router();
 
@@ -50,13 +57,35 @@ function formatOrderDetail(orderRow: Record<string, any>) {
 
   const trackingEvents = db
     .prepare(
-      `SELECT ote.id, ote.stage, ote.location, ote.note, u.role AS actorRole, ote.created_at AS createdAt
+      `SELECT ote.id, ote.stage, ote.location, ote.note, ote.courier_name AS courierName,
+              ote.waybill_number AS waybillNumber, u.role AS actorRole, ote.created_at AS createdAt
        FROM order_tracking_events ote
        JOIN users u ON u.id = ote.actor_user_id
        WHERE ote.order_id = ?
        ORDER BY ote.created_at DESC, ote.id DESC`
     )
     .all(orderRow.id);
+
+  const refundRow = db
+    .prepare(`SELECT * FROM refund_requests WHERE order_id = ?`)
+    .get(orderRow.id) as Record<string, any> | undefined;
+
+  const refundEvents = refundRow
+    ? db
+        .prepare(
+          `SELECT re.id, re.stage, re.actor_role AS actorRole, COALESCE(u.full_name, 'System') AS actorName,
+                  re.note, re.created_at AS createdAt
+           FROM refund_events re
+           LEFT JOIN users u ON u.id = re.actor_user_id
+           WHERE re.refund_request_id = ?
+           ORDER BY re.created_at DESC, re.id DESC`
+        )
+        .all(refundRow.id)
+    : [];
+
+  const sellerPaystackReady = Boolean(
+    orderRow.paystack_subaccount_code && orderRow.seller_agreement_accepted
+  );
 
   return {
     id: orderRow.id,
@@ -70,6 +99,7 @@ function formatOrderDetail(orderRow: Record<string, any>) {
     sellerBusinessName: orderRow.seller_business_name,
     sellerVerifiedBadge: Boolean(orderRow.seller_verified_badge),
     sellerPhone: orderRow.seller_phone || '',
+    sellerPaystackEnabled: sellerPaystackReady && isPaystackConfigured(),
     sellerPaymentSettings: {
       momoEnabled: Boolean(orderRow.momo_enabled),
       momoProvider: orderRow.momo_provider || '',
@@ -97,6 +127,11 @@ function formatOrderDetail(orderRow: Record<string, any>) {
     trackingNote: orderRow.tracking_note || '',
     estimatedDelivery: orderRow.estimated_delivery || '',
     courierContact: orderRow.courier_contact || '',
+    courierName: orderRow.courier_name || '',
+    waybillNumber: orderRow.waybill_number || '',
+    deliveryPin: orderRow.delivery_pin || '',
+    deliveryConfirmedBy: orderRow.delivery_confirmed_by || '',
+    deliveryConfirmedAt: orderRow.delivery_confirmed_at || null,
     trackingEvents,
     createdAt: orderRow.created_at,
     updatedAt: orderRow.updated_at,
@@ -110,6 +145,14 @@ function formatOrderDetail(orderRow: Record<string, any>) {
           amountReported: paymentRow.amount_reported !== null ? Number(paymentRow.amount_reported) : null,
           amountConfirmed: paymentRow.amount_confirmed !== null ? Number(paymentRow.amount_confirmed) : null,
           paymentMethod: paymentRow.payment_method,
+          paymentGateway: paymentRow.payment_gateway || 'manual',
+          paystackReference: paymentRow.paystack_reference || null,
+          paystackAuthorizationUrl: paymentRow.paystack_authorization_url || null,
+          paystackChannel: paymentRow.paystack_channel || null,
+          paystackPaidAt: paymentRow.paystack_paid_at || null,
+          platformFeePercent: Number(paymentRow.platform_fee_percent ?? PLATFORM_FEE_PERCENT),
+          platformFeeAmount: Number(paymentRow.platform_fee_amount ?? 0),
+          sellerPayoutAmount: Number(paymentRow.seller_payout_amount ?? 0),
           transactionReference: paymentRow.transaction_reference,
           reportedPaidAt: paymentRow.reported_paid_at,
           buyerNotes: paymentRow.buyer_notes,
@@ -118,6 +161,30 @@ function formatOrderDetail(orderRow: Record<string, any>) {
           verifiedAt: paymentRow.verified_at,
           sellerNotes: paymentRow.seller_notes,
           history,
+        }
+      : null,
+    refundRequest: refundRow
+      ? {
+          id: refundRow.id,
+          orderId: refundRow.order_id,
+          orderReference: refundRow.order_reference,
+          amountRequested: Number(refundRow.amount_requested),
+          reasonCategory: refundRow.reason_category,
+          reasonDetails: refundRow.reason_details,
+          returnAccountDetails: refundRow.return_account_details || '',
+          stage: refundRow.stage,
+          paymentGateway: paymentRow?.payment_gateway || 'manual',
+          paystackReference: paymentRow?.paystack_reference || null,
+          sellerResponseNote: refundRow.seller_response_note || '',
+          sellerRespondedAt: refundRow.seller_responded_at || null,
+          adminDecisionNote: refundRow.admin_decision_note || '',
+          adminDecidedAt: refundRow.admin_decided_at || null,
+          paystackRefundId: refundRow.paystack_refund_id || null,
+          paystackRefundStatus: refundRow.paystack_refund_status || null,
+          refundedAt: refundRow.refunded_at || null,
+          createdAt: refundRow.created_at,
+          updatedAt: refundRow.updated_at,
+          events: refundEvents,
         }
       : null,
   };
@@ -164,6 +231,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
       sellerEmail: string;
       sellerBusinessName: string;
       totalAmount: number;
+      paystackReady: boolean;
       items: EvaluatedCartItem[];
     }> = [];
 
@@ -220,14 +288,25 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
           orderReference = generateOrderReference();
         }
 
+        const deliveryPin = generateDeliveryPin();
+        const split = calculatePlatformSplit(totalAmount);
+        const sellerPayRow = db
+          .prepare(`SELECT paystack_subaccount_code, agreement_accepted FROM seller_profiles WHERE user_id = ?`)
+          .get(sellerId) as { paystack_subaccount_code?: string; agreement_accepted?: number } | undefined;
+        const sellerPaystackReady = Boolean(
+          isPaystackConfigured() &&
+            sellerPayRow?.paystack_subaccount_code &&
+            sellerPayRow?.agreement_accepted
+        );
+
         const orderRes = db
           .prepare(
             `INSERT INTO orders (
               order_reference, checkout_batch_ref, buyer_id, buyer_name, buyer_email, buyer_phone,
               seller_id, fulfillment_method, delivery_address, delivery_notes,
               promo_code_used, discount_percent, subtotal_amount, discount_amount, total_amount,
-              order_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation')`
+              order_status, delivery_pin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation', ?)`
           )
           .run(
             orderReference,
@@ -244,7 +323,8 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
             orderDiscountPercent,
             subtotalAmount,
             discountAmount,
-            totalAmount
+            totalAmount,
+            deliveryPin
           );
 
         const orderId = Number(orderRes.lastInsertRowid);
@@ -293,15 +373,32 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         const paymentRes = db
           .prepare(
             `INSERT INTO payments (
-              order_id, order_reference, buyer_id, seller_id, amount_due, status
-            ) VALUES (?, ?, ?, ?, ?, 'Not Reported')`
+              order_id, order_reference, buyer_id, seller_id, amount_due, status,
+              platform_fee_percent, platform_fee_amount, seller_payout_amount, paystack_subaccount_code
+            ) VALUES (?, ?, ?, ?, ?, 'Not Reported', ?, ?, ?, ?)`
           )
-          .run(orderId, orderReference, buyer.id, sellerId, totalAmount);
+          .run(
+            orderId,
+            orderReference,
+            buyer.id,
+            sellerId,
+            totalAmount,
+            split.platformFeePercent,
+            split.platformFeeAmount,
+            split.sellerPayoutAmount,
+            sellerPayRow?.paystack_subaccount_code || null
+          );
 
         db.prepare(
           `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
-           VALUES (?, 'Order Created', 'Not Reported', ?, 'Awaiting direct manual payment from buyer.')`
-        ).run(Number(paymentRes.lastInsertRowid), buyer.id);
+           VALUES (?, 'Order Created', 'Not Reported', ?, ?)`
+        ).run(
+          Number(paymentRes.lastInsertRowid),
+          buyer.id,
+          sellerPaystackReady
+            ? 'Ready for online payment or seller-listed direct transfer.'
+            : 'Awaiting direct manual payment from buyer.'
+        );
 
         db.prepare(
           `INSERT INTO order_tracking_events (order_id, stage, location, note, actor_user_id)
@@ -309,7 +406,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         ).run(
           orderId,
           fulfillmentMethod === 'Pickup' ? 'Seller Storefront' : 'Awaiting Seller Confirmation',
-          `Order ${orderReference} placed. Use code ${orderReference} as your Mobile Money payment reference and track progress anytime.`,
+          `Order ${orderReference} placed. Track dispatch & delivery status anytime.`,
           buyer.id
         );
 
@@ -328,6 +425,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
           sellerEmail: sellerItems[0].sellerEmail,
           sellerBusinessName: sellerItems[0].sellerBusinessName,
           totalAmount,
+          paystackReady: sellerPaystackReady,
           items: sellerItems,
         });
       }
@@ -402,6 +500,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         orderReference: o.orderReference,
         sellerBusinessName: o.sellerBusinessName,
         totalAmount: o.totalAmount,
+        paystackReady: o.paystackReady,
       })),
       emailResults,
     });
@@ -415,7 +514,7 @@ buyerRouter.get('/buyer/orders', requireAuth, requireRole('buyer'), (req: Reques
   const rows = db
     .prepare(
       `SELECT o.*, sp.business_name AS seller_business_name, sp.verified_badge AS seller_verified_badge,
-              sp.phone AS seller_phone,
+              sp.phone AS seller_phone, sp.paystack_subaccount_code, sp.agreement_accepted AS seller_agreement_accepted,
               sp.momo_enabled, sp.momo_provider, sp.momo_account_name, sp.momo_number, sp.momo_instructions,
               sp.bank_enabled, sp.bank_name, sp.bank_account_name, sp.bank_account_number, sp.bank_branch, sp.bank_instructions
        FROM orders o
@@ -436,7 +535,7 @@ buyerRouter.get('/buyer/orders/:id', requireAuth, requireRole('buyer'), (req: Re
   const row = db
     .prepare(
       `SELECT o.*, sp.business_name AS seller_business_name, sp.verified_badge AS seller_verified_badge,
-              sp.phone AS seller_phone,
+              sp.phone AS seller_phone, sp.paystack_subaccount_code, sp.agreement_accepted AS seller_agreement_accepted,
               sp.momo_enabled, sp.momo_provider, sp.momo_account_name, sp.momo_number, sp.momo_instructions,
               sp.bank_enabled, sp.bank_name, sp.bank_account_name, sp.bank_account_number, sp.bank_branch, sp.bank_instructions
        FROM orders o
@@ -450,6 +549,76 @@ buyerRouter.get('/buyer/orders/:id', requireAuth, requireRole('buyer'), (req: Re
   }
   return res.json({ order: formatOrderDetail(row) });
 });
+
+buyerRouter.post(
+  '/buyer/orders/:id/confirm-delivery',
+  requireAuth,
+  requireRole('buyer'),
+  async (req: Request, res: Response) => {
+    const orderId = parsePositiveIntId(req.params.id);
+    if (!orderId) {
+      return res.status(400).json({ error: 'Invalid order ID.' });
+    }
+    const buyer = req.authUser!;
+    const order = db
+      .prepare(
+        `SELECT o.*, sp.business_name, u.email AS seller_email
+         FROM orders o
+         JOIN seller_profiles sp ON sp.user_id = o.seller_id
+         JOIN users u ON u.id = o.seller_id
+         WHERE o.id = ? AND o.buyer_id = ?`
+      )
+      .get(orderId, buyer.id) as Record<string, any> | undefined;
+
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found.' });
+    }
+    if (order.order_status === 'Cancelled') {
+      return res.status(400).json({ error: 'Cancelled orders cannot be confirmed delivered.' });
+    }
+    if (order.order_status === 'Completed') {
+      return res.json({ message: 'Order delivery is already confirmed.', orderStatus: 'Completed' });
+    }
+
+    const confirmedAt = new Date().toISOString();
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE orders
+         SET order_status = 'Completed',
+             tracking_stage = 'Delivered / Completed',
+             delivery_confirmed_by = 'buyer',
+             delivery_confirmed_at = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(confirmedAt, orderId);
+
+      db.prepare(
+        `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+         VALUES (?, 'Delivered / Completed', ?, ?, ?, ?, ?)`
+      ).run(
+        orderId,
+        order.tracking_location || order.delivery_address || 'Delivery Address',
+        'Buyer confirmed physical delivery received.',
+        order.courier_name || '',
+        order.waybill_number || '',
+        buyer.id
+      );
+
+      createNotification({
+        userId: order.seller_id,
+        title: `Delivery Confirmed: ${order.order_reference}`,
+        message: `${buyer.fullName} confirmed delivery received for order ${order.order_reference}.`,
+        link: `/seller-dashboard?tab=orders`,
+        type: 'order_completed',
+      });
+    })();
+
+    return res.json({
+      message: 'Thank you! Order delivery confirmed and marked Completed.',
+      orderStatus: 'Completed',
+    });
+  }
+);
 
 buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const orderId = parsePositiveIntId(req.params.id);
@@ -573,9 +742,16 @@ buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), 
     });
   }
 
-  const payment = db.prepare(`SELECT id, status, buyer_notes FROM payments WHERE order_id = ?`).get(orderId) as
-    | { id: number; status: string; buyer_notes: string | null }
+  const payment = db.prepare(`SELECT id, status, payment_gateway, buyer_notes FROM payments WHERE order_id = ?`).get(orderId) as
+    | { id: number; status: string; payment_gateway?: string; buyer_notes: string | null }
     | undefined;
+
+  if (payment?.status === 'Payment Confirmed') {
+    return res.status(400).json({
+      error:
+        'Payment for this order is already confirmed. Please use "Request Refund" and select a valid refund reason so your refund passes through review.',
+    });
+  }
 
   const hasPaidOrReported =
     payment &&
@@ -623,7 +799,7 @@ buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), 
         nextPaymentStatus,
         buyer.id,
         hasPaidOrReported
-          ? `Buyer cancelled order after payment (${reason || 'No reason specified'}). Refund marked pending.`
+          ? `Buyer cancelled order after payment report (${reason || 'No reason specified'}). Refund marked pending.`
           : `Buyer cancelled unpaid order (${reason || 'No reason specified'}).`
       );
     }
@@ -674,11 +850,19 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
     return res.status(400).json({ error: 'Invalid order ID.' });
   }
   const buyer = req.authUser!;
-  const reason = sanitizeText(req.body?.reason, 350);
-  const refundDetails = sanitizeText(req.body?.refundDetails, 200);
+  const reasonCategory = sanitizeText(req.body?.reasonCategory, 100);
+  const reasonDetails = sanitizeText(req.body?.reasonDetails || req.body?.reason, 800);
+  const refundDetails = sanitizeText(req.body?.refundDetails, 240);
 
-  if (!reason || reason.length < 5) {
-    return res.status(400).json({ error: 'Please explain why you are requesting a refund (at least 5 characters).' });
+  if (!VALID_REFUND_REASONS.includes(reasonCategory as any)) {
+    return res.status(400).json({
+      error: `Please select a valid refund reason: ${VALID_REFUND_REASONS.join(', ')}.`,
+    });
+  }
+  if (!reasonDetails || reasonDetails.length < 20) {
+    return res.status(400).json({
+      error: 'Please provide a detailed explanation for your refund claim (at least 20 characters).',
+    });
   }
 
   const order = db
@@ -695,8 +879,17 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
     return res.status(404).json({ error: 'Order not found.' });
   }
 
-  const payment = db.prepare(`SELECT id, status, buyer_notes FROM payments WHERE order_id = ?`).get(orderId) as
-    | { id: number; status: string; buyer_notes: string | null }
+  const payment = db
+    .prepare(`SELECT id, status, payment_gateway, amount_due, amount_confirmed, buyer_notes FROM payments WHERE order_id = ?`)
+    .get(orderId) as
+    | {
+        id: number;
+        status: string;
+        payment_gateway: string;
+        amount_due: number;
+        amount_confirmed: number | null;
+        buyer_notes: string | null;
+      }
     | undefined;
 
   if (!payment) {
@@ -704,20 +897,76 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
   }
   if (payment.status === 'Not Reported' || payment.status === 'Payment Cancelled') {
     return res.status(400).json({
-      error: 'No payment has been reported on this order. You can simply cancel the order instead.',
+      error: 'No payment has been made on this order. You can simply cancel the order instead.',
     });
   }
   if (payment.status === 'Refunded') {
     return res.status(400).json({ error: 'This order has already been marked Refunded.' });
   }
-  if (payment.status === 'Refund Pending') {
-    return res.status(400).json({ error: 'A refund request is already pending for this order.' });
+
+  const existingRefund = db
+    .prepare(`SELECT id, stage FROM refund_requests WHERE order_id = ?`)
+    .get(orderId) as { id: number; stage: string } | undefined;
+
+  if (existingRefund && !['Cancelled', 'Admin Rejected'].includes(existingRefund.stage)) {
+    return res.status(400).json({
+      error: `A refund request for this order is already at stage "${existingRefund.stage}".`,
+    });
   }
 
-  const noteSummary = `Refund Request: ${reason}${refundDetails ? ` | Return To: ${refundDetails}` : ''}`;
+  if (payment.payment_gateway !== 'paystack' && !refundDetails) {
+    return res.status(400).json({
+      error: 'Please provide your Mobile Money or Bank account details so the seller can return your manual payment.',
+    });
+  }
+
+  const amountRequested = Number(payment.amount_confirmed || payment.amount_due || order.total_amount);
+  const noteSummary = `Refund Request [${reasonCategory}]: ${reasonDetails}${
+    refundDetails ? ` | Return To: ${refundDetails}` : ''
+  }`;
   const combinedBuyerNotes = [payment.buyer_notes, noteSummary].filter(Boolean).join(' | ').slice(0, 500);
 
+  let refundRequestId = 0;
+
   db.transaction(() => {
+    if (existingRefund) {
+      db.prepare(
+        `UPDATE refund_requests
+         SET amount_requested = ?, reason_category = ?, reason_details = ?, return_account_details = ?,
+             stage = 'Requested', seller_response_note = '', seller_responded_at = NULL,
+             admin_decision_note = '', admin_decided_by = NULL, admin_decided_at = NULL,
+             paystack_refund_id = NULL, paystack_refund_status = NULL, refunded_at = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(amountRequested, reasonCategory, reasonDetails, refundDetails, existingRefund.id);
+      refundRequestId = existingRefund.id;
+    } else {
+      const ins = db
+        .prepare(
+          `INSERT INTO refund_requests (
+            order_id, order_reference, payment_id, buyer_id, seller_id,
+            amount_requested, reason_category, reason_details, return_account_details, stage
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Requested')`
+        )
+        .run(
+          orderId,
+          order.order_reference,
+          payment.id,
+          buyer.id,
+          order.seller_id,
+          amountRequested,
+          reasonCategory,
+          reasonDetails,
+          refundDetails
+        );
+      refundRequestId = Number(ins.lastInsertRowid);
+    }
+
+    db.prepare(
+      `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+       VALUES (?, 'Requested', ?, 'buyer', ?)`
+    ).run(refundRequestId, buyer.id, `[${reasonCategory}] ${reasonDetails}`);
+
     db.prepare(
       `UPDATE payments SET status = 'Refund Pending', buyer_notes = ?, updated_at = datetime('now') WHERE id = ?`
     ).run(combinedBuyerNotes, payment.id);
@@ -730,34 +979,122 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
     createNotification({
       userId: order.seller_id,
       title: `Refund Requested: ${order.order_reference}`,
-      message: `${buyer.fullName} requested a refund for order ${order.order_reference}: ${reason}`,
-      link: `/seller-dashboard?tab=payments`,
+      message: `${buyer.fullName} requested a refund (${reasonCategory}) for order ${order.order_reference}. Review and respond in your Seller Dashboard.`,
+      link: `/seller-dashboard?tab=orders`,
       type: 'refund_requested',
     });
+
+    const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin'`).all() as Array<{ id: number }>;
+    for (const adm of admins) {
+      createNotification({
+        userId: adm.id,
+        title: `New Refund Request: ${order.order_reference}`,
+        message: `${buyer.fullName} requested GHS ${amountRequested.toFixed(2)} refund from ${order.business_name} (${reasonCategory}).`,
+        link: `/admin?tab=refunds`,
+        type: 'refund_requested',
+      });
+    }
   })();
 
   const baseUrl = getAppBaseUrl(req);
   await sendTransactionalEmail({
     toEmail: order.seller_email,
     toName: order.business_name,
-    subject: `Refund Requested for Order ${order.order_reference}`,
+    subject: `Refund Requested for Order ${order.order_reference} — ${reasonCategory}`,
     eventType: 'seller_refund_requested',
-    headline: `Refund Request: ${order.order_reference}`,
+    headline: `Refund Request (${reasonCategory}): ${order.order_reference}`,
     bodyHtml: `
-      <p>Buyer <strong>${escapeHtml(buyer.fullName)}</strong> (${escapeHtml(buyer.phone || buyer.email)}) requested a refund for order <strong>${escapeHtml(order.order_reference)}</strong>.</p>
-      <p><strong>Reason:</strong> ${escapeHtml(reason)}</p>
-      ${refundDetails ? `<p><strong>Buyer Return Account / MoMo Details:</strong> ${escapeHtml(refundDetails)}</p>` : ''}
-      <p>Please open your Seller Dashboard → Payments to verify and mark the refund once sent.</p>
+      <p>Buyer <strong>${escapeHtml(buyer.fullName)}</strong> (${escapeHtml(
+        buyer.phone || buyer.email
+      )}) submitted a staged refund claim for order <strong>${escapeHtml(order.order_reference)}</strong>.</p>
+      <p><strong>Amount:</strong> GHS ${amountRequested.toFixed(2)}<br/>
+         <strong>Valid Reason Category:</strong> ${escapeHtml(reasonCategory)}<br/>
+         <strong>Details:</strong> ${escapeHtml(reasonDetails)}</p>
+      ${refundDetails ? `<p><strong>Return Account Details:</strong> ${escapeHtml(refundDetails)}</p>` : ''}
+      <p>Please open your Seller Dashboard to approve this refund or submit a dispute for Administrator review.</p>
     `,
-    ctaLabel: 'Open Payments in Seller Dashboard',
-    ctaUrl: `${baseUrl}/seller-dashboard?tab=payments`,
-  });
+    ctaLabel: 'Review Refund in Seller Dashboard',
+    ctaUrl: `${baseUrl}/seller-dashboard?tab=orders`,
+  }).catch(() => {});
+
+  await sendAdminAlertEmail({
+    subject: `AIDOOMART Refund Alert: Order ${order.order_reference}`,
+    eventType: 'admin_refund_requested',
+    headline: `New Refund Request: ${order.order_reference}`,
+    bodyHtml: `
+      <p><strong>Buyer:</strong> ${escapeHtml(buyer.fullName)} (${escapeHtml(buyer.email)})<br/>
+         <strong>Seller:</strong> ${escapeHtml(order.business_name)}<br/>
+         <strong>Amount:</strong> GHS ${amountRequested.toFixed(2)}<br/>
+         <strong>Reason:</strong> ${escapeHtml(reasonCategory)} — ${escapeHtml(reasonDetails)}</p>
+    `,
+    ctaLabel: 'View Refunds in Admin Dashboard',
+    ctaUrl: `${baseUrl}/admin?tab=refunds`,
+  }).catch(() => {});
 
   return res.json({
-    message: 'Refund request submitted. Payment status is now Refund Pending and the seller has been notified.',
+    message:
+      'Refund request submitted and moved to Stage 1 (Requested). The seller will review and respond, with Admin arbitration available if disputed.',
     status: 'Refund Pending',
+    refundStage: 'Requested',
+    refundRequestId,
   });
 });
+
+buyerRouter.post(
+  '/buyer/refunds/:refundId/cancel',
+  requireAuth,
+  requireRole('buyer'),
+  (req: Request, res: Response) => {
+    const buyer = req.authUser!;
+    const refundId = parsePositiveIntId(req.params.refundId);
+    if (!refundId) {
+      return res.status(400).json({ error: 'Invalid refund request ID.' });
+    }
+
+    const row = db
+      .prepare(
+        `SELECT rr.*, p.amount_confirmed, p.payment_gateway
+         FROM refund_requests rr
+         JOIN payments p ON p.id = rr.payment_id
+         WHERE rr.id = ? AND rr.buyer_id = ?`
+      )
+      .get(refundId, buyer.id) as Record<string, any> | undefined;
+
+    if (!row) {
+      return res.status(404).json({ error: 'Refund request not found.' });
+    }
+    if (!['Requested', 'Under Seller Review'].includes(row.stage)) {
+      return res.status(400).json({
+        error: `Refund request cannot be withdrawn once at stage "${row.stage}".`,
+      });
+    }
+
+    const restoredPaymentStatus =
+      row.amount_confirmed !== null && Number(row.amount_confirmed) > 0
+        ? 'Payment Confirmed'
+        : 'Payment Reported — Awaiting Seller Verification';
+
+    db.transaction(() => {
+      db.prepare(`UPDATE refund_requests SET stage = 'Cancelled', updated_at = datetime('now') WHERE id = ?`).run(
+        refundId
+      );
+      db.prepare(
+        `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
+         VALUES (?, 'Cancelled', ?, 'buyer', 'Buyer withdrew their refund request.')`
+      ).run(refundId, buyer.id);
+      db.prepare(`UPDATE payments SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        restoredPaymentStatus,
+        row.payment_id
+      );
+      db.prepare(
+        `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+         VALUES (?, 'Buyer Withdrew Refund Request', ?, ?, 'Payment status restored.')`
+      ).run(row.payment_id, restoredPaymentStatus, buyer.id);
+    })();
+
+    return res.json({ message: 'Refund request withdrawn.', stage: 'Cancelled' });
+  }
+);
 
 buyerRouter.get('/buyer/reviews/eligible', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
   const eligible = db

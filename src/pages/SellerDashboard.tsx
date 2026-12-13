@@ -14,7 +14,9 @@ import {
   Package,
   Pencil,
   Plus,
+  RotateCcw,
   Send,
+  ShieldCheck,
   ShoppingBag,
   Star,
   Store,
@@ -35,7 +37,9 @@ import { useAuth } from '../context/AuthContext';
 import type {
   MarketplaceCategory,
   Order,
+  PaystackProvider,
   Product,
+  RefundRequest,
   SellerConversation,
   SellerProfile,
 } from '../types/marketplace';
@@ -43,6 +47,7 @@ import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { PhoneInput } from '../components/PhoneInput';
 import { PromoManagerPanel } from '../components/PromoManagerPanel';
+import { SellerAgreementCard } from '../components/SellerAgreementCard';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
 import { useLoginGreeting } from '../utils/greeting';
 
@@ -57,6 +62,7 @@ type SellerTab =
   | 'products'
   | 'promotions'
   | 'orders'
+  | 'refunds'
   | 'messages'
   | 'payments'
   | 'feedback';
@@ -66,6 +72,7 @@ function normalizeSellerTab(rawTab: string | null | undefined): SellerTab {
   if (rawTab === 'application' || rawTab === 'profile') return 'profile';
   if (rawTab === 'payment-settings' || rawTab === 'payments') return 'payments';
   if (rawTab === 'promos' || rawTab === 'promotions') return 'promotions';
+  if (rawTab === 'refund' || rawTab === 'refunds') return 'refunds';
   if (
     rawTab === 'overview' ||
     rawTab === 'products' ||
@@ -77,6 +84,20 @@ function normalizeSellerTab(rawTab: string | null | undefined): SellerTab {
   }
   return 'overview';
 }
+
+const ORDER_TRANSITIONS: Record<string, string[]> = {
+  'Pending Seller Confirmation': [
+    'Pending Seller Confirmation',
+    'Confirmed',
+    'Processing',
+    'Cancelled',
+  ],
+  Confirmed: ['Confirmed', 'Processing', 'Ready for Pickup / Dispatch', 'Cancelled'],
+  Processing: ['Processing', 'Ready for Pickup / Dispatch', 'Cancelled'],
+  'Ready for Pickup / Dispatch': ['Ready for Pickup / Dispatch', 'Completed'],
+  Completed: ['Completed'],
+  Cancelled: ['Cancelled'],
+};
 
 const TRACKING_STAGE_PRESETS = [
   'Order Placed',
@@ -184,17 +205,41 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [verifyNotes, setVerifyNotes] = useState<Record<number, string>>({});
   const [replyTexts, setReplyTexts] = useState<Record<string, string>>({});
 
-  // Order tracking editor state
+  // Order tracking editor & PIN verification state
   const [trackingOrderId, setTrackingOrderId] = useState<number | null>(null);
   const [trackingForm, setTrackingForm] = useState({
     trackingStage: 'Confirmed & Preparing',
     trackingLocation: '',
     estimatedDelivery: '',
+    courierName: '',
+    waybillNumber: '',
     courierContact: '',
     trackingNote: '',
     orderStatus: '',
+    deliveryPin: '',
   });
   const [savingTracking, setSavingTracking] = useState(false);
+  const [pinCompleteOrderId, setPinCompleteOrderId] = useState<number | null>(null);
+  const [pinCompleteValue, setPinCompleteValue] = useState('');
+  const [submittingPinComplete, setSubmittingPinComplete] = useState(false);
+
+  // Seller Agreement, Paystack Subaccount & Staged Refunds state
+  const [agreementChecked, setAgreementChecked] = useState(false);
+  const [acceptingAgreement, setAcceptingAgreement] = useState(false);
+  const [providers, setProviders] = useState<PaystackProvider[]>([]);
+  const [providersUnavailable, setProvidersUnavailable] = useState(false);
+  const [settlementType, setSettlementType] = useState<'mobile_money' | 'bank'>('mobile_money');
+  const [settlementBankCode, setSettlementBankCode] = useState('');
+  const [settlementAccountNumber, setSettlementAccountNumber] = useState('');
+  const [resolvedAccountName, setResolvedAccountName] = useState('');
+  const [resolvingAccount, setResolvingAccount] = useState(false);
+  const [syncingSubaccount, setSyncingSubaccount] = useState(false);
+  const [subaccountFeedback, setSubaccountFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [refunds, setRefunds] = useState<RefundRequest[]>([]);
+  const [refundNotes, setRefundNotes] = useState<Record<number, string>>({});
+  const [refundManualRefs, setRefundManualRefs] = useState<Record<number, string>>({});
+  const [busyRefundId, setBusyRefundId] = useState<number | null>(null);
 
   // Seller <-> Buyer Messages state
   const [conversations, setConversations] = useState<SellerConversation[]>([]);
@@ -207,6 +252,19 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
 
   const syncFormFromProfile = (p: SellerProfile) => {
     setProfile(p);
+    setAgreementChecked(Boolean(p.agreementAccepted));
+    if (p.paystackSettlementType === 'bank' || p.paystackSettlementType === 'mobile_money') {
+      setSettlementType(p.paystackSettlementType);
+    }
+    if (p.paystackSettlementBankCode) {
+      setSettlementBankCode(p.paystackSettlementBankCode);
+    }
+    if (p.paystackSettlementAccountNumber) {
+      setSettlementAccountNumber(p.paystackSettlementAccountNumber);
+    }
+    if (p.paystackAccountName) {
+      setResolvedAccountName(p.paystackAccountName);
+    }
     setAppForm({
       legalName: p.legalName || '',
       businessName: p.businessName || '',
@@ -236,7 +294,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
 
   const loadAll = async () => {
     try {
-      const [dash, cats, prods, ords, fb, msgs] = await Promise.all([
+      const [dash, cats, prods, ords, fb, msgs, refsRes, provRes] = await Promise.all([
         apiRequest<{ profile: SellerProfile; documents: any[]; analytics: any }>(
           '/api/seller/dashboard'
         ),
@@ -245,6 +303,10 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         apiRequest<{ orders: Order[] }>('/api/seller/orders'),
         apiRequest<{ complaints: any[]; reviews: any[] }>('/api/seller/complaints'),
         apiRequest<{ conversations: SellerConversation[] }>('/api/seller/messages'),
+        apiRequest<{ refunds: RefundRequest[] }>('/api/seller/refunds').catch(() => ({ refunds: [] })),
+        apiRequest<{ providers: PaystackProvider[] }>('/api/payments/paystack/providers')
+          .then((r) => ({ unavailable: false, providers: r.providers || [] }))
+          .catch(() => ({ unavailable: true, providers: [] as PaystackProvider[] })),
       ]);
 
       syncFormFromProfile(dash.profile);
@@ -260,6 +322,9 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       setOrders(ords.orders || []);
       setComplaints(fb.complaints || []);
       setReviews(fb.reviews || []);
+      setRefunds(refsRes.refunds || []);
+      setProvidersUnavailable(provRes.unavailable);
+      setProviders(provRes.providers);
       const convList = msgs.conversations || [];
       setConversations(convList);
       if (convList.length > 0 && !selectedBuyerId) {
@@ -427,10 +492,35 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     }
   };
 
+  const handleAcceptAgreement = async () => {
+    setAcceptingAgreement(true);
+    try {
+      const res = await apiRequest<{ message: string; profile?: SellerProfile }>(
+        '/api/seller/agreement/accept',
+        { method: 'POST', body: { accepted: true } }
+      );
+      if (res.profile) {
+        syncFormFromProfile(res.profile);
+      }
+      notifyResult(res.message || 'Seller Platform Agreement accepted.');
+      await Promise.all([loadAll(), refreshUser()]);
+    } catch (err: any) {
+      notifyResult(err?.message || 'Could not record Seller Agreement acceptance.', true);
+    } finally {
+      setAcceptingAgreement(false);
+    }
+  };
+
   const handleSaveApplication = async (submitForReview: boolean) => {
     setProfileFeedback(null);
     if (submitForReview && missingRequiredFields.length > 0) {
       const msg = `Please fill in all required information before submitting for admin approval: ${missingRequiredFields.join(', ')}.`;
+      setProfileFeedback({ ok: false, text: msg });
+      notifyResult(msg, true);
+      return;
+    }
+    if (submitForReview && !profile?.agreementAccepted && !agreementChecked) {
+      const msg = 'Please review and accept the AIDOOMART Seller Platform Agreement before submitting for review.';
       setProfileFeedback({ ok: false, text: msg });
       notifyResult(msg, true);
       return;
@@ -456,6 +546,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
           deliveryPickupNotes: appForm.deliveryPickupNotes.trim(),
           categories: appForm.categories,
           submitForReview,
+          agreementAccepted: Boolean(profile?.agreementAccepted || agreementChecked),
         },
       });
       if (res.profile) {
@@ -755,16 +846,61 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     }
   };
 
-  const handleUpdateOrderStatus = async (orderId: number, orderStatus: string) => {
+  const handleUpdateOrderStatus = async (ord: Order, nextStatus: string) => {
+    if (nextStatus === ord.orderStatus) return;
+    if (nextStatus === 'Ready for Pickup / Dispatch') {
+      setTrackingOrderId(ord.id);
+      setTrackingForm({
+        trackingStage:
+          ord.fulfillmentMethod === 'Pickup' ? 'Ready for Pickup' : 'Dispatched / In Transit',
+        trackingLocation: ord.trackingLocation || '',
+        estimatedDelivery: ord.estimatedDelivery || '',
+        courierName: ord.courierName || '',
+        waybillNumber: ord.waybillNumber || '',
+        courierContact: ord.courierContact || '',
+        trackingNote: ord.trackingNote || '',
+        orderStatus: 'Ready for Pickup / Dispatch',
+        deliveryPin: '',
+      });
+      notifyResult(
+        'Enter courier name, waybill/tracking number, and current checkpoint location below to dispatch this order.',
+        true
+      );
+      return;
+    }
+    if (nextStatus === 'Completed' && ord.deliveryConfirmedBy !== 'buyer') {
+      setPinCompleteOrderId(ord.id);
+      setPinCompleteValue('');
+      return;
+    }
     try {
-      const res = await apiRequest<{ message: string }>(`/api/seller/orders/${orderId}/status`, {
+      const res = await apiRequest<{ message: string }>(`/api/seller/orders/${ord.id}/status`, {
         method: 'PATCH',
-        body: { orderStatus },
+        body: { orderStatus: nextStatus },
       });
       notifyResult(res.message);
       await loadAll();
     } catch (err: any) {
       notifyResult(err?.message || 'Could not update order status.', true);
+    }
+  };
+
+  const handleCompleteWithPin = async (e: React.FormEvent, orderId: number) => {
+    e.preventDefault();
+    setSubmittingPinComplete(true);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/seller/orders/${orderId}/status`, {
+        method: 'PATCH',
+        body: { orderStatus: 'Completed', deliveryPin: pinCompleteValue.trim() },
+      });
+      notifyResult(res.message);
+      setPinCompleteOrderId(null);
+      setPinCompleteValue('');
+      await loadAll();
+    } catch (err: any) {
+      notifyResult(err?.message || 'Delivery PIN verification failed.', true);
+    } finally {
+      setSubmittingPinComplete(false);
     }
   };
 
@@ -778,9 +914,12 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       trackingStage: ord.trackingStage || 'Confirmed & Preparing',
       trackingLocation: ord.trackingLocation || '',
       estimatedDelivery: ord.estimatedDelivery || '',
+      courierName: ord.courierName || '',
+      waybillNumber: ord.waybillNumber || '',
       courierContact: ord.courierContact || '',
       trackingNote: ord.trackingNote || '',
       orderStatus: ord.orderStatus,
+      deliveryPin: '',
     });
   };
 
@@ -840,7 +979,112 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     }
   };
 
+  const handleResolveAccount = async () => {
+    setSubaccountFeedback(null);
+    setResolvedAccountName('');
+    if (!settlementBankCode || !settlementAccountNumber.trim()) {
+      setSubaccountFeedback({
+        ok: false,
+        text: 'Select a bank / mobile money network and enter your account number first.',
+      });
+      return;
+    }
+    setResolvingAccount(true);
+    try {
+      const res = await apiRequest<{
+        resolved: { accountNumber: string; accountName: string };
+      }>('/api/payments/paystack/resolve-account', {
+        method: 'POST',
+        body: {
+          bankCode: settlementBankCode,
+          accountNumber: settlementAccountNumber.trim(),
+        },
+      });
+      setResolvedAccountName(res.resolved.accountName);
+      setSubaccountFeedback({
+        ok: true,
+        text: `Account verified: ${res.resolved.accountName} (${res.resolved.accountNumber}).`,
+      });
+    } catch (err: any) {
+      setSubaccountFeedback({
+        ok: false,
+        text: err?.message || 'Could not verify account details.',
+      });
+    } finally {
+      setResolvingAccount(false);
+    }
+  };
+
+  const handleSyncPaystackSubaccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubaccountFeedback(null);
+    if (!settlementBankCode || !settlementAccountNumber.trim()) {
+      setSubaccountFeedback({
+        ok: false,
+        text: 'Select your settlement provider and enter your account / wallet number.',
+      });
+      return;
+    }
+    setSyncingSubaccount(true);
+    try {
+      const res = await apiRequest<{
+        message: string;
+        subaccountCode: string;
+        accountName: string;
+        profile?: SellerProfile;
+      }>('/api/seller/subaccount/sync', {
+        method: 'POST',
+        body: {
+          settlementBankCode,
+          accountNumber: settlementAccountNumber.trim(),
+          settlementType,
+        },
+      });
+      if (res.profile) {
+        syncFormFromProfile(res.profile);
+      }
+      setResolvedAccountName(res.accountName);
+      setSubaccountFeedback({ ok: true, text: res.message });
+      notifyResult(res.message);
+      await loadAll();
+    } catch (err: any) {
+      const msg = err?.message || 'Could not link automated payout account.';
+      setSubaccountFeedback({ ok: false, text: msg });
+      notifyResult(msg, true);
+    } finally {
+      setSyncingSubaccount(false);
+    }
+  };
+
+  const handleSellerRefundResponse = async (
+    refundId: number,
+    action: 'mark_review' | 'approve' | 'dispute'
+  ) => {
+    const note = (refundNotes[refundId] || '').trim();
+    const manualRefundReference = (refundManualRefs[refundId] || '').trim();
+    if (action === 'dispute' && note.length < 10) {
+      notifyResult('Please enter a detailed dispute reason (at least 10 characters).', true);
+      return;
+    }
+    setBusyRefundId(refundId);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/seller/refunds/${refundId}/respond`, {
+        method: 'POST',
+        body: { action, note, manualRefundReference },
+      });
+      notifyResult(res.message);
+      await loadAll();
+    } catch (err: any) {
+      notifyResult(err?.message || 'Could not process refund response.', true);
+    } finally {
+      setBusyRefundId(null);
+    }
+  };
+
   const totalUnreadMessages = conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+  const pendingRefundCount = refunds.filter((r) =>
+    ['Requested', 'Under Seller Review'].includes(r.stage)
+  ).length;
   const activeBuyerConversation =
     conversations.find((c) => c.buyerId === selectedBuyerId) || conversations[0] || null;
   const displayAvatar = avatarPreviewUrl || profile?.storefrontImage || '';
@@ -852,11 +1096,16 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     { id: 'promotions', label: 'Promotions', icon: <Tag className="w-4 h-4" /> },
     { id: 'orders', label: 'Orders & Tracking', icon: <Package className="w-4 h-4" /> },
     {
+      id: 'refunds',
+      label: pendingRefundCount > 0 ? `Refund Claims (${pendingRefundCount})` : 'Refund Claims',
+      icon: <RotateCcw className="w-4 h-4" />,
+    },
+    {
       id: 'messages',
       label: totalUnreadMessages > 0 ? `Messages (${totalUnreadMessages})` : 'Messages',
       icon: <MessageCircle className="w-4 h-4" />,
     },
-    { id: 'payments', label: 'Payments', icon: <CreditCard className="w-4 h-4" /> },
+    { id: 'payments', label: 'Payments & Payouts', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'feedback', label: 'Reviews & Complaints', icon: <MessageSquare className="w-4 h-4" /> },
   ];
 
@@ -953,6 +1202,28 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         </div>
       )}
 
+      {profile && !profile.agreementAccepted && (
+        <div className="p-4 rounded-xl bg-white border-2 border-[#F97316] space-y-3">
+          <SellerAgreementCard
+            checked={agreementChecked}
+            onChange={setAgreementChecked}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-slate-600">
+              Signing the Seller Platform Agreement is required to link automated payouts, publish products, and run promotions.
+            </p>
+            <button
+              type="button"
+              disabled={!agreementChecked || acceptingAgreement}
+              onClick={handleAcceptAgreement}
+              className="px-4 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-50 text-white text-xs font-semibold"
+            >
+              {acceptingAgreement ? 'Recording Signature...' : 'Sign & Activate Seller Agreement'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {statusMsg && (
         <div className="flex items-start gap-2 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
@@ -995,6 +1266,24 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-slate-500">Gross Confirmed Sales</p>
+              <p className="text-lg sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1 break-words">
+                GHS {Number(analytics.confirmedSalesTotal || 0).toFixed(2)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-slate-500">Net Seller Earnings (90%)</p>
+              <p className="text-lg sm:text-2xl font-mono font-bold text-emerald-700 tabular-nums mt-1 break-words">
+                GHS {Number(analytics.sellerNetSalesTotal || 0).toFixed(2)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-slate-500">10% Platform Fee</p>
+              <p className="text-lg sm:text-2xl font-mono font-bold text-slate-700 tabular-nums mt-1 break-words">
+                GHS {Number(analytics.platformFeeTotal || 0).toFixed(2)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
               <p className="text-[11px] sm:text-xs text-slate-500">Orders Received</p>
               <p className="text-lg sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
                 {analytics.totalOrders}
@@ -1007,9 +1296,19 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
-              <p className="text-[11px] sm:text-xs text-slate-500">Confirmed Sales</p>
-              <p className="text-lg sm:text-2xl font-mono font-bold text-emerald-700 tabular-nums mt-1 break-words">
-                GHS {Number(analytics.confirmedSalesTotal || 0).toFixed(2)}
+              <p className="text-[11px] sm:text-xs text-slate-500">Open Refund Claims</p>
+              <p className="text-lg sm:text-2xl font-mono font-bold text-amber-700 tabular-nums mt-1">
+                {analytics.pendingRefundRequests || 0}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] sm:text-xs text-slate-500">Automated Split Payout</p>
+              <p
+                className={`text-sm sm:text-base font-bold mt-1.5 ${
+                  profile?.paystackSubaccountCode ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {profile?.paystackSubaccountCode ? 'Linked (90% Auto-Split)' : 'Not Linked Yet'}
               </p>
             </div>
           </div>
@@ -1246,6 +1545,14 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                   </button>
                 </div>
               </div>
+
+              <SellerAgreementCard
+                checked={Boolean(profile?.agreementAccepted || agreementChecked)}
+                acceptedAlready={Boolean(profile?.agreementAccepted)}
+                acceptedAt={profile?.agreementAcceptedAt || null}
+                acceptedVersion={profile?.agreementVersion}
+                onChange={setAgreementChecked}
+              />
 
               {profileFeedback && (
                 <div
@@ -2007,7 +2314,11 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           <Truck className="w-3.5 h-3.5 text-[#F97316]" />
                           <span>Tracking Stage: {ord.trackingStage || 'Order Placed'}</span>
                         </p>
-                        {(ord.trackingLocation || ord.estimatedDelivery || ord.courierContact) && (
+                        {(ord.trackingLocation ||
+                          ord.estimatedDelivery ||
+                          ord.courierName ||
+                          ord.waybillNumber ||
+                          ord.courierContact) && (
                           <p className="text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
                             {ord.trackingLocation && (
                               <span className="inline-flex items-center gap-1">
@@ -2015,8 +2326,26 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                                 {ord.trackingLocation}
                               </span>
                             )}
+                            {ord.courierName && <span>Courier: {ord.courierName}</span>}
+                            {ord.waybillNumber && (
+                              <span>
+                                Waybill:{' '}
+                                <strong className="font-mono text-[#0B1F3A]">
+                                  {ord.waybillNumber}
+                                </strong>
+                              </span>
+                            )}
                             {ord.estimatedDelivery && <span>ETA: {ord.estimatedDelivery}</span>}
-                            {ord.courierContact && <span>Courier: {ord.courierContact}</span>}
+                            {ord.courierContact && <span>Rider: {ord.courierContact}</span>}
+                          </p>
+                        )}
+                        {ord.deliveryConfirmedAt && (
+                          <p className="text-emerald-700 font-semibold">
+                            Delivery Verified (
+                            {ord.deliveryConfirmedBy === 'buyer'
+                              ? 'Confirmed by Buyer'
+                              : 'Confirmed via Buyer PIN'}
+                            )
                           </p>
                         )}
                       </div>
@@ -2071,7 +2400,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           </div>
                           <div>
                             <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                              Update Order Status (Optional)
+                              Order Workflow Status
                             </label>
                             <select
                               value={trackingForm.orderStatus}
@@ -2080,20 +2409,53 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                               }
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
                             >
-                              <option value="Pending Seller Confirmation">Pending Seller Confirmation</option>
-                              <option value="Confirmed">Confirmed</option>
-                              <option value="Processing">Processing</option>
-                              <option value="Ready for Pickup / Dispatch">Ready for Pickup / Dispatch</option>
-                              <option value="Completed">Completed</option>
-                              <option value="Cancelled">Cancelled</option>
+                              {(ORDER_TRANSITIONS[ord.orderStatus] || [ord.orderStatus]).map((st) => (
+                                <option key={st} value={st}>
+                                  {st}
+                                </option>
+                              ))}
                             </select>
                           </div>
                           <div>
                             <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                              Current Location / Checkpoint
+                              Courier / Carrier Name{' '}
+                              {trackingForm.orderStatus === 'Ready for Pickup / Dispatch' ? '*' : ''}
                             </label>
                             <input
                               type="text"
+                              required={trackingForm.orderStatus === 'Ready for Pickup / Dispatch'}
+                              value={trackingForm.courierName}
+                              onChange={(e) =>
+                                setTrackingForm({ ...trackingForm, courierName: e.target.value })
+                              }
+                              placeholder="e.g. DHL Ghana, Speedaf, Store Rider"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Waybill / Tracking Number{' '}
+                              {trackingForm.orderStatus === 'Ready for Pickup / Dispatch' ? '*' : ''}
+                            </label>
+                            <input
+                              type="text"
+                              required={trackingForm.orderStatus === 'Ready for Pickup / Dispatch'}
+                              value={trackingForm.waybillNumber}
+                              onChange={(e) =>
+                                setTrackingForm({ ...trackingForm, waybillNumber: e.target.value })
+                              }
+                              placeholder="e.g. WB-903421"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-mono text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Current Location / Checkpoint{' '}
+                              {trackingForm.orderStatus === 'Ready for Pickup / Dispatch' ? '*' : ''}
+                            </label>
+                            <input
+                              type="text"
+                              required={trackingForm.orderStatus === 'Ready for Pickup / Dispatch'}
                               value={trackingForm.trackingLocation}
                               onChange={(e) =>
                                 setTrackingForm({ ...trackingForm, trackingLocation: e.target.value })
@@ -2144,6 +2506,25 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
                             />
                           </div>
+                          {trackingForm.orderStatus === 'Completed' &&
+                            ord.deliveryConfirmedBy !== 'buyer' && (
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-semibold text-emerald-800 mb-1">
+                                  Buyer 6-Digit Delivery PIN (Required to mark Completed) *
+                                </label>
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={6}
+                                  value={trackingForm.deliveryPin}
+                                  onChange={(e) =>
+                                    setTrackingForm({ ...trackingForm, deliveryPin: e.target.value })
+                                  }
+                                  placeholder="Enter buyer's 6-digit PIN"
+                                  className="w-full sm:w-56 px-3 py-2 border border-emerald-400 rounded-lg bg-white font-mono text-sm tracking-widest"
+                                />
+                              </div>
+                            )}
                         </div>
                         <div className="flex flex-wrap gap-2">
                           <button
@@ -2164,26 +2545,226 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                       </form>
                     )}
 
+                    {pinCompleteOrderId === ord.id && (
+                      <form
+                        onSubmit={(e) => handleCompleteWithPin(e, ord.id)}
+                        className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 flex flex-col sm:flex-row sm:items-end gap-2.5 text-xs"
+                      >
+                        <div className="flex-1 min-w-0">
+                          <label className="block font-bold text-emerald-900 mb-1">
+                            Enter Buyer's 6-Digit Handover PIN to Complete Order {ord.orderReference}
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            maxLength={6}
+                            value={pinCompleteValue}
+                            onChange={(e) => setPinCompleteValue(e.target.value)}
+                            placeholder="e.g. 482910"
+                            className="w-full sm:w-52 px-3 py-1.5 border border-emerald-400 rounded-lg bg-white font-mono text-sm tracking-widest"
+                          />
+                        </div>
+                        <div className="flex gap-2 shrink-0">
+                          <button
+                            type="submit"
+                            disabled={submittingPinComplete}
+                            className="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold disabled:opacity-60"
+                          >
+                            {submittingPinComplete ? 'Verifying...' : 'Verify PIN & Complete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPinCompleteOrderId(null);
+                              setPinCompleteValue('');
+                            }}
+                            className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-700"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <span className="text-xs text-slate-600">
                         Payment: <strong>{ord.payment?.status}</strong>
+                        {ord.payment?.paymentGateway === 'paystack' ? ' (Online)' : ''}
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
                         <label className="text-xs text-slate-600">Order Workflow:</label>
                         <select
                           value={ord.orderStatus}
-                          onChange={(e) => handleUpdateOrderStatus(ord.id, e.target.value)}
+                          onChange={(e) => handleUpdateOrderStatus(ord, e.target.value)}
                           className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold"
                         >
-                          <option value="Pending Seller Confirmation">Pending Seller Confirmation</option>
-                          <option value="Confirmed">Confirmed</option>
-                          <option value="Processing">Processing</option>
-                          <option value="Ready for Pickup / Dispatch">Ready for Pickup / Dispatch</option>
-                          <option value="Completed">Completed</option>
-                          <option value="Cancelled">Cancelled</option>
+                          {(ORDER_TRANSITIONS[ord.orderStatus] || [ord.orderStatus]).map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
                         </select>
                       </div>
                     </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* STAGED REFUND CLAIMS */}
+      {tab === 'refunds' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 sm:px-6 py-4 border-b border-slate-200">
+            <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+              Buyer Refund Claims &amp; Dispute Review ({refunds.length})
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Every refund claim requires a valid reason. Review, approve, or dispute with clear evidence for administrator arbitration.
+            </p>
+          </div>
+          {refunds.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500">
+              No refund requests against your store.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {refunds.map((rf) => {
+                const isBusy = busyRefundId === rf.id;
+                const canSellerAct = ['Requested', 'Under Seller Review'].includes(rf.stage);
+                return (
+                  <div key={rf.id} className="p-4 sm:p-5 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-mono text-sm font-bold text-[#0B1F3A]">
+                          Claim #{rf.id} · Order {rf.orderReference}
+                        </span>
+                        <span className="text-slate-500 ml-2">· Buyer: {rf.buyerName}</span>
+                      </div>
+                      <span
+                        className={`px-2.5 py-0.5 rounded font-semibold text-[11px] ${
+                          rf.stage === 'Refunded' || rf.stage === 'Admin Approved'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : rf.stage === 'Disputed' || rf.stage === 'Admin Rejected'
+                              ? 'bg-red-100 text-red-800'
+                              : rf.stage === 'Cancelled'
+                                ? 'bg-slate-200 text-slate-700'
+                                : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {rf.stage === 'Processing Paystack Refund' ? 'Processing Online Refund' : rf.stage}
+                      </span>
+                    </div>
+
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5">
+                      <p>
+                        <strong>Amount:</strong>{' '}
+                        <span className="font-mono font-bold tabular-nums">
+                          GHS {Number(rf.amountRequested).toFixed(2)}
+                        </span>{' '}
+                        · <strong>Channel:</strong>{' '}
+                        <span className="uppercase font-semibold">
+                          {rf.paymentGateway === 'paystack' ? 'Online' : 'Manual'}
+                        </span>
+                      </p>
+                      <p>
+                        <strong>Reason Category:</strong> {rf.reasonCategory}
+                      </p>
+                      <p className="text-slate-700 break-words">
+                        <strong>Buyer Explanation:</strong> {rf.reasonDetails}
+                      </p>
+                      {rf.returnAccountDetails && (
+                        <p className="text-slate-700 break-words">
+                          <strong>Buyer Return Details:</strong> {rf.returnAccountDetails}
+                        </p>
+                      )}
+                      {rf.paystackRefundId && (
+                        <p className="font-mono text-emerald-700">
+                          Online Refund ID: {rf.paystackRefundId}
+                          {rf.paystackRefundStatus ? ` (${rf.paystackRefundStatus})` : ''}
+                        </p>
+                      )}
+                      {rf.adminDecisionNote && (
+                        <p className="text-[#0B1F3A]">
+                          <strong>Admin Note:</strong> {rf.adminDecisionNote}
+                        </p>
+                      )}
+                    </div>
+
+                    {rf.events && rf.events.length > 0 && (
+                      <div className="space-y-1 pl-2 border-l-2 border-slate-200">
+                        {rf.events.map((ev) => (
+                          <div key={ev.id} className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-600">
+                            <span>
+                              <strong className="text-[#0B1F3A]">{ev.stage}</strong>
+                              {ev.note ? ` — ${ev.note}` : ''}
+                            </span>
+                            <span className="text-slate-400 tabular-nums">
+                              {new Date(ev.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {canSellerAct && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <input
+                            type="text"
+                            value={refundNotes[rf.id] || ''}
+                            onChange={(e) =>
+                              setRefundNotes({ ...refundNotes, [rf.id]: e.target.value })
+                            }
+                            placeholder="Response note (min 10 chars if disputing)..."
+                            className="px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                          />
+                          {(rf.paymentGateway || 'manual') === 'manual' && (
+                            <input
+                              type="text"
+                              value={refundManualRefs[rf.id] || ''}
+                              onChange={(e) =>
+                                setRefundManualRefs({ ...refundManualRefs, [rf.id]: e.target.value })
+                              }
+                              placeholder="Manual MoMo / Bank refund ref (optional)"
+                              className="px-3 py-2 border border-slate-300 rounded-lg font-mono text-xs"
+                            />
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {rf.stage === 'Requested' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleSellerRefundResponse(rf.id, 'mark_review')}
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-60"
+                            >
+                              Mark Under Review
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleSellerRefundResponse(rf.id, 'approve')}
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold disabled:opacity-60"
+                          >
+                            {rf.paymentGateway === 'paystack'
+                              ? 'Approve & Trigger Online Refund'
+                              : 'Approve Refund Claim'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleSellerRefundResponse(rf.id, 'dispute')}
+                            className="px-3.5 py-1.5 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 font-semibold disabled:opacity-60"
+                          >
+                            Dispute &amp; Escalate to Admin
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -2348,19 +2929,191 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         </div>
       )}
 
-      {/* UNIFIED PAYMENTS: RECEIVING SETTINGS + ORDER VERIFICATION */}
+      {/* UNIFIED PAYMENTS: AUTOMATED PAYOUT + MANUAL SETTINGS + VERIFICATION */}
       {tab === 'payments' && (
         <div className="space-y-6">
+          {/* Automated Split Payout Account */}
+          <form
+            onSubmit={handleSyncPaystackSubaccount}
+            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#0B1F3A] flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+                  <span>Automated Split Payout Account (90% Seller / 10% Platform)</span>
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">
+                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts whenever buyers pay online with Card or Mobile Money.
+                </p>
+              </div>
+              {profile?.paystackSubaccountCode ? (
+                <span className="px-2.5 py-1 rounded bg-emerald-100 text-emerald-800 text-xs font-mono font-bold">
+                  Linked: {profile.paystackSubaccountCode}
+                </span>
+              ) : (
+                <span className="px-2.5 py-1 rounded bg-amber-100 text-amber-900 text-xs font-semibold">
+                  Not Linked
+                </span>
+              )}
+            </div>
+
+            {profile?.paystackSubaccountCode && (
+              <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1 text-emerald-950">
+                <p>
+                  <strong>Verified Settlement Name:</strong> {profile.paystackAccountName || 'Verified'}
+                </p>
+                <p>
+                  <strong>Payout Account ID:</strong>{' '}
+                  <span className="font-mono font-semibold">{profile.paystackSubaccountCode}</span>
+                  {profile.paystackSettlementAccountNumber
+                    ? ` · Account: ${profile.paystackSettlementAccountNumber}`
+                    : ''}
+                </p>
+                {profile.paystackLastSyncedAt && (
+                  <p className="text-[11px] text-emerald-800 tabular-nums">
+                    Last Synced: {new Date(profile.paystackLastSyncedAt).toLocaleString()}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {profile?.paystackError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                Last Sync Error: {profile.paystackError}
+              </div>
+            )}
+
+            {providersUnavailable ? (
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                Online payout verification is not configured on the server yet. Once enabled by platform administration, you can verify and link your Ghana settlement account here.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Settlement Channel
+                    </label>
+                    <select
+                      value={settlementType}
+                      onChange={(e) => {
+                        const next = e.target.value as 'mobile_money' | 'bank';
+                        setSettlementType(next);
+                        setSettlementBankCode('');
+                        setResolvedAccountName('');
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
+                    >
+                      <option value="mobile_money">Ghana Mobile Money (MTN / Telecel / AT)</option>
+                      <option value="bank">Ghana Commercial Bank</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {settlementType === 'mobile_money' ? 'Mobile Money Network *' : 'Bank Name *'}
+                    </label>
+                    <select
+                      value={settlementBankCode}
+                      onChange={(e) => {
+                        setSettlementBankCode(e.target.value);
+                        setResolvedAccountName('');
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
+                    >
+                      <option value="">Select provider...</option>
+                      {providers
+                        .filter((p) =>
+                          settlementType === 'mobile_money'
+                            ? p.type === 'mobile_money'
+                            : p.type !== 'mobile_money'
+                        )
+                        .map((p) => (
+                          <option key={`${p.code}-${p.name}`} value={p.code}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {settlementType === 'mobile_money'
+                        ? 'MoMo Wallet Number *'
+                        : 'Bank Account Number *'}
+                    </label>
+                    <input
+                      type="text"
+                      value={settlementAccountNumber}
+                      onChange={(e) => {
+                        setSettlementAccountNumber(e.target.value);
+                        setResolvedAccountName('');
+                      }}
+                      placeholder={settlementType === 'mobile_money' ? '0240000000' : 'Account number'}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
+                    />
+                  </div>
+                </div>
+
+                {resolvedAccountName && (
+                  <p className="text-xs font-semibold text-emerald-700">
+                    Verified Account Holder: {resolvedAccountName}
+                  </p>
+                )}
+
+                {subaccountFeedback && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs font-semibold ${
+                      subaccountFeedback.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {subaccountFeedback.text}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    type="button"
+                    disabled={resolvingAccount}
+                    onClick={handleResolveAccount}
+                    className="min-h-[40px] px-4 py-2 rounded-lg border border-[#0B1F3A] text-[#0B1F3A] hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold"
+                  >
+                    {resolvingAccount ? 'Verifying...' : 'Verify Account Name'}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncingSubaccount || !profile?.agreementAccepted}
+                    className="min-h-[40px] px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-semibold"
+                  >
+                    {syncingSubaccount
+                      ? 'Linking Payout Account...'
+                      : profile?.paystackSubaccountCode
+                        ? 'Update Linked Payout Account'
+                        : 'Link Automated Payout Account'}
+                  </button>
+                </div>
+                {!profile?.agreementAccepted && (
+                  <p className="text-[11px] text-amber-800">
+                    Accept the Seller Platform Agreement above before linking your automated payout account.
+                  </p>
+                )}
+              </>
+            )}
+          </form>
+
           <form
             onSubmit={handleSavePaymentSettings}
             className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5"
           >
             <div>
               <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
-                Payment Receiving Settings
+                Manual Transfer Receiving Details (Fallback)
               </h2>
               <p className="text-xs text-slate-600 mt-1">
-                Configure your Mobile Money and/or Bank Transfer accounts. Only enabled methods are displayed to buyers during checkout.
+                Configure your Mobile Money and/or Bank Transfer accounts for manual buyer transfers when online checkout is not used.
               </p>
             </div>
 
@@ -2498,7 +3251,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               disabled={savingPaymentSettings}
               className="min-h-[42px] px-5 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-60 text-white text-xs font-semibold"
             >
-              {savingPaymentSettings ? 'Saving Payment Settings...' : 'Save Payment Receiving Details'}
+              {savingPaymentSettings ? 'Saving Payment Settings...' : 'Save Manual Receiving Details'}
             </button>
           </form>
 
@@ -2506,10 +3259,10 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200">
               <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-                Customer Payment Verification ({orders.length})
+                Customer Payment &amp; Commission Breakdown ({orders.length})
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Always verify incoming transfers in your Mobile Money wallet or bank statement before confirming payment.
+                Online payments settle automatically (90% seller / 10% platform). For manual transfers, verify funds before confirming. To process refunds, use the Refund Claims tab.
               </p>
             </div>
             {orders.length === 0 ? (
@@ -2518,6 +3271,13 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               <div className="divide-y divide-slate-200">
                 {orders.map((ord) => {
                   const isBusy = verifyingOrderId === ord.id;
+                  const isPaystackConfirmed =
+                    ord.payment?.paymentGateway === 'paystack' &&
+                    ord.payment?.status === 'Payment Confirmed';
+                  const netPayout =
+                    ord.payment?.sellerPayoutAmount ?? Number((ord.totalAmount * 0.9).toFixed(2));
+                  const feeAmount =
+                    ord.payment?.platformFeeAmount ?? Number((ord.totalAmount * 0.1).toFixed(2));
                   return (
                     <div key={ord.id} className="p-4 sm:p-5 space-y-3 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2527,103 +3287,100 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           </span>
                           <span className="text-slate-500 ml-2">· Buyer: {ord.buyerName}</span>
                         </div>
-                        <span className="font-semibold text-[#F97316]">{ord.payment?.status}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold uppercase text-[10px]">
+                            {ord.payment?.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}
+                          </span>
+                          <span className="font-semibold text-[#F97316]">{ord.payment?.status}</span>
+                        </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3">
                         <div>
-                          <span className="text-slate-500 block">Amount Due</span>
+                          <span className="text-slate-500 block">Gross Amount</span>
                           <strong className="font-mono tabular-nums">GHS {ord.totalAmount.toFixed(2)}</strong>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Reported Paid</span>
-                          <strong className="font-mono tabular-nums">
-                            {ord.payment?.amountReported !== null && ord.payment?.amountReported !== undefined
-                              ? `GHS ${ord.payment.amountReported.toFixed(2)}`
-                              : '—'}
+                          <span className="text-slate-500 block">Seller Share (90%)</span>
+                          <strong className="font-mono text-emerald-700 tabular-nums">
+                            GHS {Number(netPayout).toFixed(2)}
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Method</span>
-                          <strong>{ord.payment?.paymentMethod || '—'}</strong>
+                          <span className="text-slate-500 block">Platform Fee (10%)</span>
+                          <strong className="font-mono text-slate-700 tabular-nums">
+                            GHS {Number(feeAmount).toFixed(2)}
+                          </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Tx Ref</span>
-                          <strong className="font-mono">{ord.payment?.transactionReference || '—'}</strong>
+                          <span className="text-slate-500 block">Method / Channel</span>
+                          <strong className="uppercase">
+                            {ord.payment?.paystackChannel || ord.payment?.paymentMethod || '—'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Reference</span>
+                          <strong className="font-mono break-all">
+                            {ord.payment?.paystackReference || ord.payment?.transactionReference || '—'}
+                          </strong>
                         </div>
                       </div>
 
                       {ord.payment?.buyerNotes && (
-                        <div
-                          className={`rounded-lg px-3 py-2 text-xs border ${
-                            ord.payment.status === 'Refund Pending'
-                              ? 'bg-amber-50 border-amber-300 text-amber-950'
-                              : 'bg-slate-50 border-slate-200 text-slate-700'
-                          }`}
-                        >
-                          <strong>Buyer Note / Refund Info:</strong> {ord.payment.buyerNotes}
+                        <div className="rounded-lg px-3 py-2 text-xs border bg-slate-50 border-slate-200 text-slate-700">
+                          <strong>Buyer Note:</strong> {ord.payment.buyerNotes}
                         </div>
                       )}
 
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="text"
-                          value={verifyNotes[ord.id] || ''}
-                          onChange={(e) => setVerifyNotes({ ...verifyNotes, [ord.id]: e.target.value })}
-                          placeholder="Verification or refund notes (optional)..."
-                          className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
-                        />
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'confirm', ord.totalAmount)}
-                            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold"
-                          >
-                            {isBusy ? 'Updating...' : 'Confirm Payment Received'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'not_received', ord.totalAmount)}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 font-semibold disabled:opacity-60"
-                          >
-                            Not Received
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'amount_mismatch', ord.totalAmount)}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-amber-300 text-amber-800 font-semibold disabled:opacity-60"
-                          >
-                            Amount Mismatch
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'under_review', ord.totalAmount)}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold disabled:opacity-60"
-                          >
-                            Flag / Review
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'refund_pending', ord.totalAmount)}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-orange-300 bg-orange-50 text-orange-800 font-semibold disabled:opacity-60"
-                          >
-                            Refund Pending
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleVerifyPayment(ord.id, 'refunded', ord.totalAmount)}
-                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white font-semibold disabled:opacity-60"
-                          >
-                            Mark Refunded
-                          </button>
+                      {isPaystackConfirmed ? (
+                        <p className="text-xs font-semibold text-emerald-700">
+                          Verified automatically via Online Checkout — manual override disabled.
+                        </p>
+                      ) : (
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={verifyNotes[ord.id] || ''}
+                            onChange={(e) => setVerifyNotes({ ...verifyNotes, [ord.id]: e.target.value })}
+                            placeholder="Verification note (optional)..."
+                            className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyPayment(ord.id, 'confirm', ord.totalAmount)}
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold"
+                            >
+                              {isBusy ? 'Updating...' : 'Confirm Payment Received'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyPayment(ord.id, 'not_received', ord.totalAmount)}
+                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 font-semibold disabled:opacity-60"
+                            >
+                              Not Received
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyPayment(ord.id, 'amount_mismatch', ord.totalAmount)}
+                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-amber-300 text-amber-800 font-semibold disabled:opacity-60"
+                            >
+                              Amount Mismatch
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleVerifyPayment(ord.id, 'under_review', ord.totalAmount)}
+                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold disabled:opacity-60"
+                            >
+                              Flag / Review
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   );
                 })}

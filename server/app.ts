@@ -9,6 +9,7 @@ import { sellerRouter } from './routes/seller.ts';
 import { adminRouter } from './routes/admin.ts';
 import { promosRouter } from './routes/promos.ts';
 import { notificationsRouter } from './routes/notifications.ts';
+import { paymentsRouter } from './routes/payments.ts';
 
 function normalizeNetlifyPath(rawUrl: string): string {
   const fnPrefix = '/.netlify/functions/api';
@@ -46,7 +47,14 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(
+    express.json({
+      limit: '10mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request).rawBody = buf;
+      },
+    })
+  );
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
   // Security headers
@@ -94,6 +102,7 @@ export function createApp() {
   app.use('/api/admin', adminRouter);
   app.use('/api/promos', promosRouter);
   app.use('/api/notifications', notificationsRouter);
+  app.use('/api/payments', paymentsRouter);
 
   // Explicit JSON 404 for unmatched API endpoints
   app.use('/api', (_req, res) => {

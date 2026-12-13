@@ -25,6 +25,7 @@ declare global {
       authUser?: AuthenticatedUser | null;
       sessionId?: string | null;
       csrfToken?: string | null;
+      rawBody?: Buffer;
     }
   }
 }
