@@ -82,6 +82,13 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
   const [error, setError] = useState('');
   const [payingOrderId, setPayingOrderId] = useState<number | null>(null);
   const [paystackError, setPaystackError] = useState('');
+  const [gatewayConfig, setGatewayConfig] = useState<{
+    isTestMode: boolean;
+    testMomoNumber: string | null;
+  }>({
+    isTestMode: false,
+    testMomoNumber: null,
+  });
   const [createdOrders, setCreatedOrders] = useState<
     Array<{
       orderId: number;
@@ -91,6 +98,20 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
       paystackReady?: boolean;
     }>
   >([]);
+
+  useEffect(() => {
+    apiRequest<{
+      isTestMode?: boolean;
+      testMomoNumber?: string | null;
+    }>('/api/payments/paystack/config')
+      .then((cfg) => {
+        setGatewayConfig({
+          isTestMode: Boolean(cfg.isTestMode),
+          testMomoNumber: cfg.testMomoNumber || null,
+        });
+      })
+      .catch(() => {});
+  }, []);
 
   const sellerGroups = useMemo(() => {
     const map = new Map<number, { sellerName: string; items: typeof items; total: number }>();
@@ -252,7 +273,10 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
       const placed = res.orders || [];
       setCreatedOrders(placed);
       if (placed.length > 0) {
-        const totalPaid = placed.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
+        const totalPaid = placed.reduce(
+          (sum, o) => sum + Number(o.totalAmount || 0),
+          0
+        );
         trackPurchase({
           transactionId: placed.map((o) => o.orderReference).join(','),
           value: totalPaid,
@@ -299,13 +323,28 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
             <CheckCircle2 className="w-8 h-8 text-emerald-600 shrink-0 mt-0.5" />
             <div className="min-w-0 flex-1">
               <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1F3A]">
-                Order Placed Successfully
+                Order Created — Complete Online Payment
               </h1>
-              <p className="text-xs sm:text-sm text-slate-600">
-                Your order(s) are confirmed with unique tracking codes. Pay online instantly via Secure Checkout or view seller payment details.
+              <p className="text-xs sm:text-sm text-slate-600 mt-1">
+                Pay securely with Mobile Money or Card below. After entering your MoMo PIN, click{' '}
+                <strong>I Have Made Payment — Check Status</strong> inside Order Details so your seller can confirm receipt.
               </p>
             </div>
           </div>
+
+          {gatewayConfig.isTestMode && (
+            <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-950 space-y-1">
+              <p className="font-bold">Test Mode Ghana Mobile Money Guide</p>
+              <p>
+                Paystack Test Mode does not charge real MoMo wallets. At the Mobile Money prompt, use Ghana test number{' '}
+                <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
+                  {gatewayConfig.testMomoNumber || '0551234987'}
+                </strong>{' '}
+                (any Ghana network) or test card, approve the prompt, then click{' '}
+                <strong>I Have Made Payment — Check Status</strong> on Order Details.
+              </p>
+            </div>
+          )}
 
           {paystackError && (
             <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
@@ -325,11 +364,11 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                     Code: {ord.orderReference}
                   </p>
                   <p className="text-sm font-mono font-semibold text-[#F97316] tabular-nums">
-                    Amount Payable: GHS {ord.totalAmount.toFixed(2)}
+                    Total: GHS {Number(ord.totalAmount).toFixed(2)}
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
-                  {ord.paystackReady && (
+                  {ord.paystackReady ? (
                     <button
                       type="button"
                       disabled={payingOrderId === ord.orderId}
@@ -340,16 +379,20 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                       <span>
                         {payingOrderId === ord.orderId
                           ? 'Connecting Checkout...'
-                          : 'Pay Online Now (Card / MoMo)'}
+                          : 'Pay Online Now (MoMo / Card)'}
                       </span>
                     </button>
+                  ) : (
+                    <span className="px-3 py-2 rounded-lg bg-amber-100 text-amber-900 text-[11px] font-semibold">
+                      Seller Payout Linking Pending
+                    </span>
                   )}
                   <button
                     type="button"
                     onClick={() => onNavigate(`/buyer-dashboard/orders/${ord.orderId}`)}
                     className="px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold whitespace-nowrap"
                   >
-                    Order Details
+                    Order Details &amp; Check Status
                   </button>
                   <button
                     type="button"
@@ -364,7 +407,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
           </div>
 
           <p className="text-xs text-slate-600">
-            For online-enabled sellers, your Card or Mobile Money payment automatically settles 90% to the seller and 10% platform fee in GHS. For manual bank or Mobile Money transfers, open <strong>Order Details</strong> and use the 8-character code as your payment reference.
+            Pay securely via Mobile Money or Card. Once your payment is verified, the seller confirms receipt to release your Delivery PIN.
           </p>
         </div>
       </div>
@@ -398,7 +441,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
           <p className="text-sm text-slate-600">
             {user
               ? 'You are currently signed in as a Seller/Admin. Please sign in with a Buyer account to place marketplace orders.'
-              : 'Please sign in or register a verified Buyer account to complete checkout and track your manual payments.'}
+              : 'Please sign in or register a verified Buyer account to complete online checkout and track your orders.'}
           </p>
           <div className="flex flex-col sm:flex-row justify-center gap-2.5 sm:gap-3 pt-2">
             <button
@@ -523,7 +566,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
           {sellerGroups.length > 1 && (
             <div className="p-3.5 rounded-lg bg-orange-50 border border-orange-200 text-xs text-slate-800 break-words">
-              Your cart includes items from <strong>{sellerGroups.length} different sellers</strong>. AIDOOMART will create a separate seller-specific order and unique tracking code for each seller so online checkout automatically routes 90% to each verified seller (with 10% platform commission) or provides direct transfer instructions if a seller only accepts manual payment.
+              Your cart includes items from <strong>{sellerGroups.length} different sellers</strong>. AIDOOMART will create a separate seller-specific order and unique tracking code for each seller so each store can confirm and fulfill your items independently.
             </div>
           )}
         </div>
@@ -672,7 +715,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
           <div className="pt-4 border-t border-slate-200 space-y-2 text-sm">
             <div className="flex justify-between text-slate-600">
-              <span>Original Subtotal</span>
+              <span>Items Subtotal</span>
               <span className="font-mono tabular-nums">GHS {displaySubtotal.toFixed(2)}</span>
             </div>
             {appliedPromos.map((ap) => (
@@ -690,10 +733,17 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
               </div>
             )}
             <div className="flex justify-between font-bold text-base text-[#0B1F3A] pt-2 border-t border-slate-100">
-              <span>Total Payable</span>
+              <span>Total</span>
               <span className="font-mono tabular-nums">GHS {finalTotal.toFixed(2)}</span>
             </div>
           </div>
+
+          {gatewayConfig.isTestMode && (
+            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-950">
+              <strong>Test Mode Active:</strong> Use Ghana MoMo test number{' '}
+              <span className="font-mono font-bold">{gatewayConfig.testMomoNumber || '0551234987'}</span> when prompted for your Mobile Money number.
+            </div>
+          )}
 
           {error && (
             <p className="text-xs text-red-700 bg-red-50 border border-red-200 p-3 rounded-lg">
@@ -710,7 +760,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
               ? 'Creating Order...'
               : unavailableCount > 0
                 ? 'Remove Unavailable Items to Continue'
-                : 'Place Order & View Payment Details'}
+                : 'Place Order & Proceed to Online Payment'}
           </button>
         </div>
       </form>

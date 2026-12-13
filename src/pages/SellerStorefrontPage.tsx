@@ -26,6 +26,7 @@ interface PublicSeller {
   storefrontImage: string | null;
   businessPhotos: string[];
   verifiedBadge: boolean;
+  paystackEnabled?: boolean;
   momoEnabled: boolean;
   bankEnabled: boolean;
 }
@@ -216,13 +217,10 @@ export function SellerStorefrontPage({ sellerUserId, onNavigate }: SellerStorefr
               </span>
             )}
             <span className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5">
-              <strong className="text-slate-800">Accepted Manual Payments:</strong>{' '}
-              {[
-                seller.momoEnabled ? 'Mobile Money' : '',
-                seller.bankEnabled ? 'Bank Transfer' : '',
-              ]
-                .filter(Boolean)
-                .join(' · ') || 'Contact seller / awaiting setup'}
+              <strong className="text-slate-800">Accepted Payments:</strong>{' '}
+              {seller.paystackEnabled
+                ? 'Online Checkout (MTN MoMo · Telecel Cash · AT Money · Card)'
+                : 'Online Checkout setup pending'}
             </span>
           </div>
 

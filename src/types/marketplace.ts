@@ -199,6 +199,9 @@ export interface Product {
   images: string[];
   published: boolean;
   moderatedReason: string | null;
+  moderationStatus?: string;
+  prohibitedFlags?: string[];
+  duplicateOfProductId?: number | null;
   createdAt: string;
   updatedAt: string;
   seller?: {
@@ -263,6 +266,8 @@ export interface OrderPayment {
   paystackAuthorizationUrl?: string | null;
   paystackChannel?: string | null;
   paystackPaidAt?: string | null;
+  gatewayVerified?: boolean;
+  processingFeeAmount?: number;
   platformFeePercent?: number;
   platformFeeAmount?: number;
   sellerPayoutAmount?: number;
@@ -309,6 +314,8 @@ export interface Order {
   subtotalAmount: number;
   discountAmount: number;
   totalAmount: number;
+  processingFeeAmount?: number;
+  totalPayableWithFee?: number;
   orderStatus: OrderStatus;
   trackingStage?: string;
   trackingLocation?: string;
@@ -453,3 +460,131 @@ export interface AppNotification {
   isRead: boolean;
   createdAt: string;
 }
+
+export type AnalyticsTimeframe = 'daily' | 'weekly' | 'monthly' | 'yearly';
+
+export interface AnalyticsPeriodSummary {
+  label: string;
+  grossSales: number;
+  netEarnings: number;
+  platformFees: number;
+  ordersCount: number;
+  paidOrdersCount: number;
+  pendingOrdersCount: number;
+  cancelledOrdersCount: number;
+  refundedAmount: number;
+  aov: number;
+  previousGrossSales: number;
+  growthPercent: number | null;
+}
+
+export interface AnalyticsSeriesPoint {
+  key: string;
+  label: string;
+  shortLabel: string;
+  ordersCount: number;
+  paidOrdersCount: number;
+  grossSales: number;
+  netEarnings: number;
+  platformFees: number;
+  aov: number;
+}
+
+export interface YearlyComparisonRow {
+  year: number;
+  ordersCount: number;
+  paidOrdersCount: number;
+  cancelledOrdersCount: number;
+  grossSales: number;
+  netEarnings: number;
+  platformFees: number;
+  refundedAmount: number;
+  aov: number;
+  completionRate: number;
+  bestMonthLabel: string | null;
+  bestMonthNetEarnings: number;
+}
+
+export interface AnalyticsTopProduct {
+  productId: number;
+  title: string;
+  categoryName: string;
+  unitsSold: number;
+  ordersCount: number;
+  grossSales: number;
+  netEarnings: number;
+  currentStock: number;
+  published: boolean;
+}
+
+export interface AnalyticsCategoryStat {
+  categoryName: string;
+  unitsSold: number;
+  ordersCount: number;
+  grossSales: number;
+  netEarnings: number;
+  sharePercent: number;
+}
+
+export interface AnalyticsRecentTransaction {
+  orderId: number;
+  orderReference: string;
+  buyerFirstName: string;
+  totalAmount: number;
+  netEarnings: number;
+  paymentStatus: string;
+  orderStatus: string;
+  fulfillmentMethod: string;
+  createdAt: string;
+}
+
+export interface SellerAnalyticsReport {
+  generatedAt: string;
+  timeframe: AnalyticsTimeframe;
+  selectedYear: number;
+  availableYears: number[];
+  summaries: {
+    daily: AnalyticsPeriodSummary;
+    weekly: AnalyticsPeriodSummary;
+    monthly: AnalyticsPeriodSummary;
+    yearly: AnalyticsPeriodSummary;
+    allTime: {
+      grossSales: number;
+      netEarnings: number;
+      platformFees: number;
+      ordersCount: number;
+      paidOrdersCount: number;
+      aov: number;
+    };
+  };
+  series: AnalyticsSeriesPoint[];
+  yearlyComparison: YearlyComparisonRow[];
+  topProducts: AnalyticsTopProduct[];
+  categoryPerformance: AnalyticsCategoryStat[];
+  fulfillmentBreakdown: Array<{
+    method: string;
+    ordersCount: number;
+    grossSales: number;
+    sharePercent: number;
+  }>;
+  customerMetrics: {
+    uniqueBuyers: number;
+    repeatBuyers: number;
+    repeatRatePercent: number;
+    averageRating: number;
+    totalReviews: number;
+  };
+  operationalHealth: {
+    paymentConfirmationRate: number;
+    orderCompletionRate: number;
+    refundRate: number;
+    cancelledOrdersCount: number;
+    lowStockCount: number;
+    outOfStockCount: number;
+    pendingPaymentCheckCount: number;
+    readyToFulfillCount: number;
+  };
+  recentTransactions: AnalyticsRecentTransaction[];
+  strategicInsights: string[];
+}
+

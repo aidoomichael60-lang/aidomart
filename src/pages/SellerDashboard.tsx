@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { AIDOMART_ASSETS } from '../constants/assets';
-import { apiRequest } from '../lib/api';
+import { apiRequest, subscribeDataChanged } from '../lib/api';
 import {
   chunkUploadBatches,
   prepareDocumentFiles,
@@ -48,6 +48,7 @@ import { SafeAssetImage } from '../components/SafeAssetImage';
 import { PhoneInput } from '../components/PhoneInput';
 import { PromoManagerPanel } from '../components/PromoManagerPanel';
 import { SellerAgreementCard } from '../components/SellerAgreementCard';
+import { SellerAnalyticsPanel } from '../components/SellerAnalyticsPanel';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
 import { useLoginGreeting } from '../utils/greeting';
 
@@ -69,6 +70,7 @@ type SellerTab =
 
 function normalizeSellerTab(rawTab: string | null | undefined): SellerTab {
   if (!rawTab) return 'overview';
+  if (rawTab === 'analytics') return 'overview';
   if (rawTab === 'application' || rawTab === 'profile') return 'profile';
   if (rawTab === 'payment-settings' || rawTab === 'payments') return 'payments';
   if (rawTab === 'promos' || rawTab === 'promotions') return 'promotions';
@@ -136,7 +138,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [uploadingGallery, setUploadingGallery] = useState(false);
   const [uploadingDocs, setUploadingDocs] = useState(false);
   const [uploadingProductImages, setUploadingProductImages] = useState(false);
-  const [savingPaymentSettings, setSavingPaymentSettings] = useState(false);
   const [verifyingOrderId, setVerifyingOrderId] = useState<number | null>(null);
   const [busyProductId, setBusyProductId] = useState<number | null>(null);
   const [savingProduct, setSavingProduct] = useState(false);
@@ -146,7 +147,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [photoFeedback, setPhotoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [docFeedback, setDocFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [profileFeedback, setProfileFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [paymentFeedback, setPaymentFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
 
   // Business & Verification form state
@@ -159,21 +159,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     locationCity: '',
     deliveryPickupNotes: '',
     categories: [] as string[],
-  });
-
-  // Payment settings state
-  const [payForm, setPayForm] = useState({
-    momoEnabled: false,
-    momoProvider: 'MTN Mobile Money',
-    momoAccountName: '',
-    momoNumber: '',
-    momoInstructions: '',
-    bankEnabled: false,
-    bankName: '',
-    bankAccountName: '',
-    bankAccountNumber: '',
-    bankBranch: '',
-    bankInstructions: '',
   });
 
   // Product editor & preview state
@@ -228,6 +213,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [acceptingAgreement, setAcceptingAgreement] = useState(false);
   const [providers, setProviders] = useState<PaystackProvider[]>([]);
   const [providersUnavailable, setProvidersUnavailable] = useState(false);
+  const [gatewayTestMode, setGatewayTestMode] = useState(false);
+  const [gatewayTestMomoNumber, setGatewayTestMomoNumber] = useState<string | null>(null);
   const [settlementType, setSettlementType] = useState<'mobile_money' | 'bank'>('mobile_money');
   const [settlementBankCode, setSettlementBankCode] = useState('');
   const [settlementAccountNumber, setSettlementAccountNumber] = useState('');
@@ -275,21 +262,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       deliveryPickupNotes: p.deliveryPickupNotes || '',
       categories: p.categories || [],
     });
-    if (p.paymentSettings) {
-      setPayForm({
-        momoEnabled: Boolean(p.paymentSettings.momoEnabled),
-        momoProvider: p.paymentSettings.momoProvider || 'MTN Mobile Money',
-        momoAccountName: p.paymentSettings.momoAccountName || '',
-        momoNumber: p.paymentSettings.momoNumber || '',
-        momoInstructions: p.paymentSettings.momoInstructions || '',
-        bankEnabled: Boolean(p.paymentSettings.bankEnabled),
-        bankName: p.paymentSettings.bankName || '',
-        bankAccountName: p.paymentSettings.bankAccountName || '',
-        bankAccountNumber: p.paymentSettings.bankAccountNumber || '',
-        bankBranch: p.paymentSettings.bankBranch || '',
-        bankInstructions: p.paymentSettings.bankInstructions || '',
-      });
-    }
   };
 
   const loadAll = async () => {
@@ -304,9 +276,23 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         apiRequest<{ complaints: any[]; reviews: any[] }>('/api/seller/complaints'),
         apiRequest<{ conversations: SellerConversation[] }>('/api/seller/messages'),
         apiRequest<{ refunds: RefundRequest[] }>('/api/seller/refunds').catch(() => ({ refunds: [] })),
-        apiRequest<{ providers: PaystackProvider[] }>('/api/payments/paystack/providers')
-          .then((r) => ({ unavailable: false, providers: r.providers || [] }))
-          .catch(() => ({ unavailable: true, providers: [] as PaystackProvider[] })),
+        apiRequest<{
+          providers: PaystackProvider[];
+          isTestMode?: boolean;
+          testMomoNumber?: string | null;
+        }>('/api/payments/paystack/providers')
+          .then((r) => ({
+            unavailable: false,
+            providers: r.providers || [],
+            isTestMode: Boolean(r.isTestMode),
+            testMomoNumber: r.testMomoNumber || null,
+          }))
+          .catch(() => ({
+            unavailable: true,
+            providers: [] as PaystackProvider[],
+            isTestMode: false,
+            testMomoNumber: null as string | null,
+          })),
       ]);
 
       syncFormFromProfile(dash.profile);
@@ -325,6 +311,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       setRefunds(refsRes.refunds || []);
       setProvidersUnavailable(provRes.unavailable);
       setProviders(provRes.providers);
+      setGatewayTestMode(provRes.isTestMode);
+      setGatewayTestMomoNumber(provRes.testMomoNumber);
       const convList = msgs.conversations || [];
       setConversations(convList);
       if (convList.length > 0 && !selectedBuyerId) {
@@ -398,6 +386,13 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   }, [user?.id, user?.role]);
 
   useEffect(() => {
+    if (user?.role !== 'seller') return;
+    return subscribeDataChanged(() => {
+      loadAll();
+    });
+  }, [user?.id, user?.role]);
+
+  useEffect(() => {
     return () => {
       if (avatarPreviewUrl) {
         URL.revokeObjectURL(avatarPreviewUrl);
@@ -449,7 +444,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const recommendedChecks = [
     { label: 'Storefront Profile Picture', done: Boolean(profile?.storefrontImage || avatarPreviewUrl) },
     { label: 'Product Categories', done: appForm.categories.length > 0 },
-    { label: 'Payment Receiving Method', done: Boolean(payForm.momoEnabled || payForm.bankEnabled) },
+    { label: 'Automated Payout Account Linked', done: Boolean(profile?.paystackSubaccountCode) },
   ];
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -710,32 +705,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     }
   };
 
-  const handleSavePaymentSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPaymentFeedback(null);
-    setSavingPaymentSettings(true);
-    try {
-      const res = await apiRequest<{ message: string; profile?: SellerProfile }>(
-        '/api/seller/payment-settings',
-        {
-          method: 'PUT',
-          body: payForm,
-        }
-      );
-      if (res.profile) {
-        syncFormFromProfile(res.profile);
-      }
-      setPaymentFeedback({ ok: true, text: res.message });
-      notifyResult(res.message);
-      await Promise.all([loadAll(), refreshUser()]);
-    } catch (err: any) {
-      const msg = err?.message || 'Could not save payment settings.';
-      setPaymentFeedback({ ok: false, text: msg });
-      notifyResult(msg, true);
-    } finally {
-      setSavingPaymentSettings(false);
-    }
-  };
 
   const handleProductImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -1090,7 +1059,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const displayAvatar = avatarPreviewUrl || profile?.storefrontImage || '';
 
   const tabs: Array<{ id: SellerTab; label: string; icon: React.ReactNode }> = [
-    { id: 'overview', label: 'Overview', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'overview', label: 'Overview & Analytics', icon: <BarChart3 className="w-4 h-4" /> },
     { id: 'profile', label: 'Profile & Verification', icon: <Store className="w-4 h-4" /> },
     { id: 'products', label: 'Products', icon: <ShoppingBag className="w-4 h-4" /> },
     { id: 'promotions', label: 'Promotions', icon: <Tag className="w-4 h-4" /> },
@@ -1333,6 +1302,11 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </div>
             )}
           </div>
+
+          <SellerAnalyticsPanel
+            onNavigateTab={(nextTab) => setTab(nextTab)}
+            onExportSuccess={(msg) => notifyResult(msg)}
+          />
         </div>
       )}
 
@@ -2162,100 +2136,157 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {products.map((p) => (
-                  <div
-                    key={p.id}
-                    className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/80 transition-colors"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setViewingImageIdx(0);
-                        setViewingProduct(p);
-                      }}
-                      className="flex items-center gap-3 min-w-0 flex-1 text-left group"
-                    >
-                      <SafeAssetImage
-                        src={p.images[0] || ''}
-                        alt={p.title}
-                        className="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0 group-hover:border-[#F97316] transition-colors"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-sm font-semibold text-[#0B1F3A] group-hover:text-[#F97316] transition-colors truncate">
-                          {p.title}
-                        </h3>
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          {p.categoryName} · GHS {p.price.toFixed(2)} · Stock: {p.stock} ·{' '}
-                          <span className={p.published ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
-                            {p.published ? 'Published' : 'Unpublished'}
-                          </span>
-                        </p>
-                        <p className="text-[11px] text-[#F97316] font-medium mt-0.5">
-                          Click to preview images &amp; make changes
-                        </p>
+                {products.map((p) => {
+                  const modStatus =
+                    p.moderationStatus || (p.moderatedReason ? 'Hidden' : 'Approved');
+                  const isModerated = Boolean(p.moderatedReason) || modStatus !== 'Approved';
+                  const isRemovedOrTakedown =
+                    modStatus === 'Takedown Requested' ||
+                    modStatus === 'Removed - Prohibited' ||
+                    modStatus === 'Removed - Duplicate' ||
+                    modStatus === 'Flagged';
+
+                  return (
+                    <div key={p.id} className="p-3.5 sm:p-4 space-y-2.5 hover:bg-slate-50/80 transition-colors">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setViewingImageIdx(0);
+                            setViewingProduct(p);
+                          }}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left group"
+                        >
+                          <SafeAssetImage
+                            src={p.images[0] || ''}
+                            alt={p.title}
+                            className="w-14 h-14 rounded-lg object-cover border border-slate-200 shrink-0 group-hover:border-[#F97316] transition-colors"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h3 className="text-sm font-semibold text-[#0B1F3A] group-hover:text-[#F97316] transition-colors truncate">
+                                {p.title}
+                              </h3>
+                              {isModerated && (
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                    modStatus === 'Takedown Requested' || modStatus === 'Flagged'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-red-50 text-red-700 border-red-200'
+                                  }`}
+                                >
+                                  {modStatus}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-500 tabular-nums">
+                              {p.categoryName} · GHS {p.price.toFixed(2)} · Stock: {p.stock} ·{' '}
+                              <span
+                                className={
+                                  isModerated
+                                    ? 'text-red-700 font-semibold'
+                                    : p.published
+                                      ? 'text-emerald-700 font-semibold'
+                                      : 'text-slate-400'
+                                }
+                              >
+                                {isModerated
+                                  ? 'Hidden from Shoppers'
+                                  : p.published
+                                    ? 'Published'
+                                    : 'Unpublished'}
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-[#F97316] font-medium mt-0.5">
+                              Click to preview images &amp; make changes
+                            </p>
+                          </div>
+                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startEditProduct(p)}
+                            className="px-2.5 py-1.5 rounded border border-slate-300 hover:border-[#0B1F3A] text-xs font-semibold text-slate-700"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyProductId === p.id || (isRemovedOrTakedown && !p.published)}
+                            title={
+                              isRemovedOrTakedown && !p.published
+                                ? 'Moderated listings cannot be republished until cleared by an administrator.'
+                                : undefined
+                            }
+                            onClick={async () => {
+                              setBusyProductId(p.id);
+                              try {
+                                const res = await apiRequest<{ message: string }>(`/api/seller/products/${p.id}`, {
+                                  method: 'PUT',
+                                  body: { published: !p.published },
+                                });
+                                notifyResult(res.message || `Updated ${p.title}.`);
+                                await loadAll();
+                              } catch (err: any) {
+                                notifyResult(err?.message || 'Could not update product visibility.', true);
+                              } finally {
+                                setBusyProductId(null);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-semibold text-slate-700 disabled:opacity-50"
+                          >
+                            {busyProductId === p.id ? 'Updating...' : p.published ? 'Unpublish' : 'Publish'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyProductId === p.id}
+                            onClick={async () => {
+                              setBusyProductId(p.id);
+                              try {
+                                const res = await apiRequest<{ message: string }>(`/api/seller/products/${p.id}`, {
+                                  method: 'DELETE',
+                                });
+                                if (editingProductId === p.id) {
+                                  setEditingProductId(null);
+                                }
+                                if (viewingProduct?.id === p.id) {
+                                  setViewingProduct(null);
+                                }
+                                notifyResult(res.message || `Deleted ${p.title}.`);
+                                await loadAll();
+                              } catch (err: any) {
+                                notifyResult(err?.message || 'Could not delete product.', true);
+                              } finally {
+                                setBusyProductId(null);
+                              }
+                            }}
+                            aria-label="Delete product"
+                            className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                    </button>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => startEditProduct(p)}
-                        className="px-2.5 py-1.5 rounded border border-slate-300 hover:border-[#0B1F3A] text-xs font-semibold text-slate-700"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyProductId === p.id}
-                        onClick={async () => {
-                          setBusyProductId(p.id);
-                          try {
-                            const res = await apiRequest<{ message: string }>(`/api/seller/products/${p.id}`, {
-                              method: 'PUT',
-                              body: { published: !p.published },
-                            });
-                            notifyResult(res.message || `Updated ${p.title}.`);
-                            await loadAll();
-                          } catch (err: any) {
-                            notifyResult(err?.message || 'Could not update product visibility.', true);
-                          } finally {
-                            setBusyProductId(null);
-                          }
-                        }}
-                        className="px-2.5 py-1.5 rounded border border-slate-300 text-xs font-semibold text-slate-700 disabled:opacity-50"
-                      >
-                        {busyProductId === p.id ? 'Updating...' : p.published ? 'Unpublish' : 'Publish'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyProductId === p.id}
-                        onClick={async () => {
-                          setBusyProductId(p.id);
-                          try {
-                            const res = await apiRequest<{ message: string }>(`/api/seller/products/${p.id}`, {
-                              method: 'DELETE',
-                            });
-                            if (editingProductId === p.id) {
-                              setEditingProductId(null);
-                            }
-                            if (viewingProduct?.id === p.id) {
-                              setViewingProduct(null);
-                            }
-                            notifyResult(res.message || `Deleted ${p.title}.`);
-                            await loadAll();
-                          } catch (err: any) {
-                            notifyResult(err?.message || 'Could not delete product.', true);
-                          } finally {
-                            setBusyProductId(null);
-                          }
-                        }}
-                        aria-label="Delete product"
-                        className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-50"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+
+                      {isModerated && (
+                        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 space-y-1">
+                          <p className="font-bold">
+                            Administrator Notice ({modStatus}):
+                          </p>
+                          <p>
+                            {p.moderatedReason ||
+                              'This listing is currently hidden from shoppers pending administrator review.'}
+                          </p>
+                          {modStatus === 'Takedown Requested' && (
+                            <p className="font-semibold text-red-900">
+                              Please delete this listing using the trash icon or update it to comply for re-review.
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -2929,7 +2960,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         </div>
       )}
 
-      {/* UNIFIED PAYMENTS: AUTOMATED PAYOUT + MANUAL SETTINGS + VERIFICATION */}
+      {/* UNIFIED PAYMENTS: AUTOMATED PAYOUT + PAYMENT VERIFICATION */}
       {tab === 'payments' && (
         <div className="space-y-6">
           {/* Automated Split Payout Account */}
@@ -2944,7 +2975,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                   <span>Automated Split Payout Account (90% Seller / 10% Platform)</span>
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts whenever buyers pay online with Card or Mobile Money.
+                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts. AIDOOMART applies a flat 10% platform commission (which includes Paystack processing fees), so your 90% share settles intact.
                 </p>
               </div>
               {profile?.paystackSubaccountCode ? (
@@ -2957,6 +2988,19 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                 </span>
               )}
             </div>
+
+            {gatewayTestMode && (
+              <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-950 space-y-1">
+                <p className="font-bold">Paystack Test Mode Enabled</p>
+                <p>
+                  You can enter your Mobile Money network and number directly and click{' '}
+                  <strong>Link Automated Payout Account</strong>. If Paystack's 3/day live bank resolve limit is reached, AIDOOMART automatically links a Test Mode payout account (Test Bank <span className="font-mono font-semibold">001</span>) while saving your MoMo number. When testing checkout as a buyer, use Ghana MoMo test number{' '}
+                  <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
+                    {gatewayTestMomoNumber || '0551234987'}
+                  </strong>.
+                </p>
+              </div>
+            )}
 
             {profile?.paystackSubaccountCode && (
               <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1 text-emerald-950">
@@ -2978,9 +3022,9 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </div>
             )}
 
-            {profile?.paystackError && (
-              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
-                Last Sync Error: {profile.paystackError}
+            {profile?.paystackError && !profile?.paystackSubaccountCode && (
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                Previous Sync Note: {profile.paystackError} — Select your network and click Link Automated Payout Account again to sync cleanly.
               </div>
             )}
 
@@ -3050,7 +3094,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         setSettlementAccountNumber(e.target.value);
                         setResolvedAccountName('');
                       }}
-                      placeholder={settlementType === 'mobile_money' ? '0240000000' : 'Account number'}
+                      placeholder={settlementType === 'mobile_money' ? '0200000000' : 'Account number'}
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
                     />
                   </div>
@@ -3104,165 +3148,14 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
             )}
           </form>
 
-          <form
-            onSubmit={handleSavePaymentSettings}
-            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5"
-          >
-            <div>
-              <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
-                Manual Transfer Receiving Details (Fallback)
-              </h2>
-              <p className="text-xs text-slate-600 mt-1">
-                Configure your Mobile Money and/or Bank Transfer accounts for manual buyer transfers when online checkout is not used.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              <div className="p-4 border border-slate-200 rounded-xl space-y-3">
-                <label className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={payForm.momoEnabled}
-                    onChange={(e) => setPayForm({ ...payForm, momoEnabled: e.target.checked })}
-                  />
-                  <span>Enable Mobile Money</span>
-                </label>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Provider</label>
-                  <select
-                    value={payForm.momoProvider}
-                    onChange={(e) => setPayForm({ ...payForm, momoProvider: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  >
-                    <option value="MTN Mobile Money">MTN Mobile Money</option>
-                    <option value="Telecel Cash">Telecel Cash</option>
-                    <option value="AT Money">AT Money</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Registered Account Holder Name
-                  </label>
-                  <input
-                    type="text"
-                    value={payForm.momoAccountName}
-                    onChange={(e) => setPayForm({ ...payForm, momoAccountName: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Mobile Money Number
-                  </label>
-                  <input
-                    type="tel"
-                    value={payForm.momoNumber}
-                    onChange={(e) => setPayForm({ ...payForm, momoNumber: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Instructions</label>
-                  <input
-                    type="text"
-                    value={payForm.momoInstructions}
-                    onChange={(e) => setPayForm({ ...payForm, momoInstructions: e.target.value })}
-                    placeholder="Include your Order Reference in the MoMo reference field"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="p-4 border border-slate-200 rounded-xl space-y-3">
-                <label className="flex items-center gap-2 font-display text-sm font-bold text-[#0B1F3A] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={payForm.bankEnabled}
-                    onChange={(e) => setPayForm({ ...payForm, bankEnabled: e.target.checked })}
-                  />
-                  <span>Enable Bank Transfer</span>
-                </label>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Bank Name</label>
-                  <input
-                    type="text"
-                    value={payForm.bankName}
-                    onChange={(e) => setPayForm({ ...payForm, bankName: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Full Account Holder Name
-                  </label>
-                  <input
-                    type="text"
-                    value={payForm.bankAccountName}
-                    onChange={(e) => setPayForm({ ...payForm, bankAccountName: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Account Number</label>
-                    <input
-                      type="text"
-                      value={payForm.bankAccountNumber}
-                      onChange={(e) => setPayForm({ ...payForm, bankAccountNumber: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Branch</label>
-                    <input
-                      type="text"
-                      value={payForm.bankBranch}
-                      onChange={(e) => setPayForm({ ...payForm, bankBranch: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Instructions</label>
-                  <input
-                    type="text"
-                    value={payForm.bankInstructions}
-                    onChange={(e) => setPayForm({ ...payForm, bankInstructions: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {paymentFeedback && (
-              <div
-                className={`p-3 rounded-lg border text-xs font-semibold ${
-                  paymentFeedback.ok
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : 'bg-red-50 border-red-200 text-red-700'
-                }`}
-              >
-                {paymentFeedback.text}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={savingPaymentSettings}
-              className="min-h-[42px] px-5 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-60 text-white text-xs font-semibold"
-            >
-              {savingPaymentSettings ? 'Saving Payment Settings...' : 'Save Manual Receiving Details'}
-            </button>
-          </form>
-
           {/* Order Payment Verification */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200">
               <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-                Customer Payment &amp; Commission Breakdown ({orders.length})
+                Customer Online Payments &amp; Final Confirmation ({orders.length})
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Online payments settle automatically (90% seller / 10% platform). For manual transfers, verify funds before confirming. To process refunds, use the Refund Claims tab.
+                AIDOOMART charges a flat 10% platform commission (which includes Paystack processing fees), so your 90% seller share settles cleanly. Once a payment shows <strong>Gateway Verified</strong>, click <strong>Confirm Payment &amp; Accept Order</strong> to release the buyer's Delivery PIN.
               </p>
             </div>
             {orders.length === 0 ? (
@@ -3271,13 +3164,18 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               <div className="divide-y divide-slate-200">
                 {orders.map((ord) => {
                   const isBusy = verifyingOrderId === ord.id;
-                  const isPaystackConfirmed =
-                    ord.payment?.paymentGateway === 'paystack' &&
-                    ord.payment?.status === 'Payment Confirmed';
+                  const isConfirmed = ord.payment?.status === 'Payment Confirmed';
+                  const isGatewayVerified = Boolean(ord.payment?.gatewayVerified);
+                  const isLegacyManual = ord.payment?.paymentGateway === 'manual';
+                  const canConfirmOrder =
+                    !isConfirmed &&
+                    ord.orderStatus !== 'Cancelled' &&
+                    (isGatewayVerified || isLegacyManual);
                   const netPayout =
                     ord.payment?.sellerPayoutAmount ?? Number((ord.totalAmount * 0.9).toFixed(2));
                   const feeAmount =
                     ord.payment?.platformFeeAmount ?? Number((ord.totalAmount * 0.1).toFixed(2));
+
                   return (
                     <div key={ord.id} className="p-4 sm:p-5 space-y-3 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3287,21 +3185,26 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           </span>
                           <span className="text-slate-500 ml-2">· Buyer: {ord.buyerName}</span>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold uppercase text-[10px]">
-                            {ord.payment?.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}
+                            {isLegacyManual ? 'LEGACY' : 'ONLINE'}
                           </span>
+                          {isGatewayVerified && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold uppercase text-[10px]">
+                              GATEWAY VERIFIED
+                            </span>
+                          )}
                           <span className="font-semibold text-[#F97316]">{ord.payment?.status}</span>
                         </div>
                       </div>
 
                       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3">
                         <div>
-                          <span className="text-slate-500 block">Gross Amount</span>
+                          <span className="text-slate-500 block">Order Total</span>
                           <strong className="font-mono tabular-nums">GHS {ord.totalAmount.toFixed(2)}</strong>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Seller Share (90%)</span>
+                          <span className="text-slate-500 block">Your Share (90%)</span>
                           <strong className="font-mono text-emerald-700 tabular-nums">
                             GHS {Number(netPayout).toFixed(2)}
                           </strong>
@@ -3313,7 +3216,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           </strong>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Method / Channel</span>
+                          <span className="text-slate-500 block">Channel</span>
                           <strong className="uppercase">
                             {ord.payment?.paystackChannel || ord.payment?.paymentMethod || '—'}
                           </strong>
@@ -3332,43 +3235,33 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         </div>
                       )}
 
-                      {isPaystackConfirmed ? (
+                      {isConfirmed ? (
                         <p className="text-xs font-semibold text-emerald-700">
-                          Verified automatically via Online Checkout — manual override disabled.
+                          Payment Confirmed &amp; Order Accepted — Delivery PIN released to buyer.
                         </p>
-                      ) : (
+                      ) : canConfirmOrder ? (
                         <div className="flex flex-col sm:flex-row gap-2">
                           <input
                             type="text"
                             value={verifyNotes[ord.id] || ''}
                             onChange={(e) => setVerifyNotes({ ...verifyNotes, [ord.id]: e.target.value })}
-                            placeholder="Verification note (optional)..."
+                            placeholder="Confirmation or preparation note (optional)..."
                             className="flex-1 px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
                           />
                           <div className="flex flex-wrap gap-2">
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() => handleVerifyPayment(ord.id, 'confirm', ord.totalAmount)}
-                              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold"
+                              onClick={() =>
+                                handleVerifyPayment(
+                                  ord.id,
+                                  'confirm',
+                                  Number(ord.payment?.amountReported || ord.payment?.amountDue || ord.totalAmount)
+                                )
+                              }
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold"
                             >
-                              {isBusy ? 'Updating...' : 'Confirm Payment Received'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleVerifyPayment(ord.id, 'not_received', ord.totalAmount)}
-                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 font-semibold disabled:opacity-60"
-                            >
-                              Not Received
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => handleVerifyPayment(ord.id, 'amount_mismatch', ord.totalAmount)}
-                              className="min-h-[38px] px-2.5 py-1.5 rounded-lg border border-amber-300 text-amber-800 font-semibold disabled:opacity-60"
-                            >
-                              Amount Mismatch
+                              {isBusy ? 'Confirming...' : 'Confirm Payment & Accept Order'}
                             </button>
                             <button
                               type="button"
@@ -3380,6 +3273,10 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                             </button>
                           </div>
                         </div>
+                      ) : (
+                        <p className="text-xs text-slate-500">
+                          Awaiting buyer to complete Mobile Money / Card checkout and click <em>"I Have Made Payment — Check Status"</em> before you can confirm this order.
+                        </p>
                       )}
                     </div>
                   );

@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Package,
   Phone,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Truck,
@@ -16,7 +17,10 @@ import {
 } from 'lucide-react';
 import { apiRequest, subscribeDataChanged } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import { VALID_REFUND_REASONS, type Order } from '../types/marketplace';
+import {
+  VALID_REFUND_REASONS,
+  type Order,
+} from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
@@ -33,16 +37,14 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   const [error, setError] = useState('');
   const [copiedRef, setCopiedRef] = useState(false);
 
-  // Payment report form
-  const [showReportForm, setShowReportForm] = useState(false);
-  const [reportMethod, setReportMethod] = useState('');
-  const [reportAmount, setReportAmount] = useState('');
-  const [reportTxRef, setReportTxRef] = useState('');
-  const [reportPaidAt, setReportPaidAt] = useState(() => new Date().toISOString().slice(0, 16));
-  const [reportNotes, setReportNotes] = useState('');
-  const [reportMsg, setReportMsg] = useState('');
-  const [reportErr, setReportErr] = useState('');
-  const [submittingReport, setSubmittingReport] = useState(false);
+  // Gateway config & online payment status
+  const [gatewayConfig, setGatewayConfig] = useState<{
+    isTestMode: boolean;
+    testMomoNumber: string | null;
+  }>({
+    isTestMode: false,
+    testMomoNumber: null,
+  });
 
   // Buyer Cancel, Delivery Confirm & Staged Refund forms
   const [showCancelForm, setShowCancelForm] = useState(false);
@@ -57,10 +59,26 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   const [confirmingDelivery, setConfirmingDelivery] = useState(false);
   const [copiedPin, setCopiedPin] = useState(false);
   const [payingPaystack, setPayingPaystack] = useState(false);
+  const [checkingPaystack, setCheckingPaystack] = useState(false);
   const [paystackVerifyMsg, setPaystackVerifyMsg] = useState('');
+  const [paystackPendingMsg, setPaystackPendingMsg] = useState('');
   const [paystackVerifyErr, setPaystackVerifyErr] = useState('');
   const [orderActionMsg, setOrderActionMsg] = useState('');
   const [orderActionErr, setOrderActionErr] = useState('');
+
+  useEffect(() => {
+    apiRequest<{
+      isTestMode?: boolean;
+      testMomoNumber?: string | null;
+    }>('/api/payments/paystack/config')
+      .then((cfg) => {
+        setGatewayConfig({
+          isTestMode: Boolean(cfg.isTestMode),
+          testMomoNumber: cfg.testMomoNumber || null,
+        });
+      })
+      .catch(() => {});
+  }, []);
 
   const loadOrder = useCallback(async (silent = false) => {
     if (!Number.isFinite(orderId) || orderId <= 0) {
@@ -108,22 +126,27 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
 
     let active = true;
     setPaystackVerifyErr('');
+    setPaystackPendingMsg('');
     apiRequest<{
       verified: boolean;
-      alreadyConfirmed?: boolean;
-      orderReference: string;
-      grossAmount: number;
+      alreadyVerified?: boolean;
+      orderReference?: string;
+      grossAmount?: number;
       channel?: string;
       message: string;
     }>(`/api/payments/paystack/verify/${encodeURIComponent(ref)}`)
       .then(async (res) => {
         if (!active) return;
-        setPaystackVerifyMsg(
-          res.message ||
-            `Online payment verified for order ${res.orderReference} (GHS ${Number(res.grossAmount || 0).toFixed(2)}).`
-        );
-        window.history.replaceState({}, '', window.location.pathname);
-        await loadOrder(true);
+        if (res.verified) {
+          setPaystackVerifyMsg(
+            res.message ||
+              `Online payment verified for order ${res.orderReference} (GHS ${Number(res.grossAmount || 0).toFixed(2)}).`
+          );
+          window.history.replaceState({}, '', window.location.pathname);
+          await loadOrder(true);
+        } else {
+          setPaystackPendingMsg(res.message);
+        }
       })
       .catch((err: any) => {
         if (!active) return;
@@ -196,51 +219,6 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
     );
   }
 
-  const openReportModal = (ord: Order) => {
-    const methods: string[] = [];
-    if (ord.sellerPaymentSettings?.momoEnabled) {
-      methods.push(`Mobile Money (${ord.sellerPaymentSettings.momoProvider})`);
-    }
-    if (ord.sellerPaymentSettings?.bankEnabled) {
-      methods.push(`Bank Transfer (${ord.sellerPaymentSettings.bankName})`);
-    }
-    setReportMethod(methods[0] || 'Mobile Money');
-    setReportAmount(ord.totalAmount.toFixed(2));
-    setReportTxRef('');
-    setReportNotes('');
-    setReportMsg('');
-    setReportErr('');
-    setShowReportForm(true);
-  };
-
-  const handleSubmitPaymentReport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmittingReport(true);
-    setReportMsg('');
-    setReportErr('');
-    try {
-      const res = await apiRequest<{ message: string }>(
-        `/api/buyer/orders/${order.id}/report-payment`,
-        {
-          method: 'POST',
-          body: {
-            paymentMethod: reportMethod,
-            amountReported: Number(reportAmount),
-            transactionReference: reportTxRef,
-            reportedPaidAt: new Date(reportPaidAt).toISOString(),
-            buyerNotes: reportNotes,
-          },
-        }
-      );
-      setReportMsg(res.message);
-      setShowReportForm(false);
-      await loadOrder(true);
-    } catch (err: any) {
-      setReportErr(err.message || 'Could not report payment.');
-    } finally {
-      setSubmittingReport(false);
-    }
-  };
 
   const handleCancelOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -337,6 +315,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
 
   const handlePayWithPaystack = async () => {
     setPaystackVerifyErr('');
+    setPaystackPendingMsg('');
     setPayingPaystack(true);
     try {
       const res = await apiRequest<{ authorizationUrl: string }>('/api/payments/paystack/initialize', {
@@ -350,31 +329,45 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
     }
   };
 
-  const handleCheckOnlinePaymentStatus = async (ref: string) => {
+  const handleCheckOnlinePaymentStatus = async () => {
     setPaystackVerifyErr('');
     setPaystackVerifyMsg('');
-    setPayingPaystack(true);
+    setPaystackPendingMsg('');
+    setCheckingPaystack(true);
     try {
       const res = await apiRequest<{
         verified: boolean;
-        orderReference: string;
-        grossAmount: number;
+        orderReference?: string;
+        grossAmount?: number;
         message: string;
-      }>(`/api/payments/paystack/verify/${encodeURIComponent(ref)}`);
-      setPaystackVerifyMsg(
-        res.message ||
-          `Online payment verified for order ${res.orderReference} (GHS ${Number(res.grossAmount || 0).toFixed(2)}).`
-      );
-      await loadOrder(true);
+      }>(`/api/payments/paystack/check-order/${order.id}`, {
+        method: 'POST',
+        body: {},
+      });
+      if (res.verified) {
+        setPaystackVerifyMsg(
+          res.message ||
+            `Online payment verified for order ${res.orderReference} (GHS ${Number(res.grossAmount || 0).toFixed(2)}).`
+        );
+        await loadOrder(true);
+      } else {
+        setPaystackPendingMsg(res.message);
+      }
     } catch (err: any) {
       setPaystackVerifyErr(err?.message || 'Could not verify online payment status yet.');
     } finally {
-      setPayingPaystack(false);
+      setCheckingPaystack(false);
     }
   };
 
+  const orderTotal = Number(order.totalAmount || 0);
+
+  const isGatewayVerified = Boolean(order.payment?.gatewayVerified);
   const isPaystackPaid =
-    order.payment?.paymentGateway === 'paystack' && order.payment?.status === 'Payment Confirmed';
+    order.payment?.paymentGateway === 'paystack' &&
+    ['Payment Confirmed', 'Refund Pending', 'Refunded'].includes(order.payment?.status || '');
+  const isAwaitingSellerConfirm =
+    isGatewayVerified && order.payment?.status === 'Payment Reported — Awaiting Seller Verification';
   const canCancel =
     ['Pending Seller Confirmation', 'Confirmed', 'Processing'].includes(order.orderStatus) &&
     order.payment?.status !== 'Payment Confirmed';
@@ -423,6 +416,12 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-900 flex items-start gap-2.5">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
           <span>{paystackVerifyMsg}</span>
+        </div>
+      )}
+      {paystackPendingMsg && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-950 flex items-start gap-2.5">
+          <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <span>{paystackPendingMsg}</span>
         </div>
       )}
       {paystackVerifyErr && (
@@ -810,14 +809,14 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
           )}
         </div>
 
-        {/* Right Column: Online Checkout / Manual Payment, Delivery & Staged Refunds */}
+        {/* Right Column: Online Checkout Payment, Seller Confirmation & Staged Refunds */}
         <div className="lg:col-span-5 space-y-6 min-w-0">
           {isPaystackPaid ? (
             <div className="bg-white border border-emerald-200 rounded-xl p-4 sm:p-6 space-y-3">
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                 <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-                  Online Payment Receipt
+                  Online Payment Confirmed
                 </h2>
               </div>
               <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1.5 text-slate-800">
@@ -828,7 +827,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-600">Amount Paid</span>
                   <span className="font-mono font-bold tabular-nums">
-                    GHS {Number(order.payment.amountReported || order.totalAmount).toFixed(2)}
+                    GHS {Number(order.payment.amountConfirmed || order.payment.amountReported || orderTotal).toFixed(2)}
                   </span>
                 </div>
                 {order.payment.paystackChannel && (
@@ -853,236 +852,147 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                 )}
               </div>
               <p className="text-[11px] text-slate-500">
-                Verified automatically via AIDOOMART Secure Checkout (GHS). 90% settles directly to {order.sellerBusinessName} and 10% platform service commission.
+                Payment verified and confirmed by {order.sellerBusinessName}.
               </p>
+            </div>
+          ) : isAwaitingSellerConfirm ? (
+            <div className="bg-white border border-amber-300 rounded-xl p-4 sm:p-6 space-y-4">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                    Online Payment Verified — Awaiting Seller Confirmation
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Your Mobile Money / Card payment succeeded at the gateway. For safety,{' '}
+                    <strong>{order.sellerBusinessName}</strong> must confirm receipt in their dashboard to accept your order and release your Delivery Confirmation PIN.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs space-y-1.5 text-slate-800">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600">Gateway Status</span>
+                  <span className="font-bold text-emerald-800">Paid &amp; Verified</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600">Order Status</span>
+                  <span className="font-bold text-amber-900">Awaiting Seller Confirmation</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-600">Amount Paid</span>
+                  <span className="font-mono font-bold tabular-nums">
+                    GHS {Number(order.payment.amountReported || orderTotal).toFixed(2)}
+                  </span>
+                </div>
+                {order.payment.paystackChannel && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-600">Channel</span>
+                    <span className="font-semibold uppercase">{order.payment.paystackChannel}</span>
+                  </div>
+                )}
+                {order.payment.paystackReference && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-600">Payment Ref</span>
+                    <span className="font-mono font-semibold break-all">{order.payment.paystackReference}</span>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={checkingPaystack}
+                onClick={handleCheckOnlinePaymentStatus}
+                className="w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0B1F3A]"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingPaystack ? 'animate-spin' : ''}`} />
+                <span>{checkingPaystack ? 'Refreshing Status...' : 'Refresh Payment & Order Status'}</span>
+              </button>
             </div>
           ) : (
             <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
-              {order.sellerPaystackEnabled &&
-                order.payment?.status !== 'Payment Confirmed' &&
-                order.orderStatus !== 'Cancelled' && (
-                  <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-[#0B1F3A]">
-                        Instant Online Checkout (GHS)
-                      </span>
-                      <span className="font-mono text-xs font-bold text-emerald-800 tabular-nums">
-                        GHS {order.totalAmount.toFixed(2)}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-700 leading-relaxed">
-                      Pay instantly with Visa/Mastercard or MTN/Telecel/AirtelTigo Mobile Money. Verified automatically in seconds.
-                    </p>
-                    <button
-                      type="button"
-                      disabled={payingPaystack}
-                      onClick={handlePayWithPaystack}
-                      className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
-                    >
-                      <CreditCard className="w-4 h-4" />
-                      <span>
-                        {payingPaystack
-                          ? 'Connecting Secure Checkout...'
-                          : 'Pay Online Now (Card / MoMo)'}
-                      </span>
-                    </button>
-                    {order.payment?.paystackReference && (
-                      <button
-                        type="button"
-                        disabled={payingPaystack}
-                        onClick={() => handleCheckOnlinePaymentStatus(order.payment.paystackReference!)}
-                        className="w-full min-h-[36px] inline-flex items-center justify-center px-3 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 disabled:opacity-60 text-emerald-800 text-[11px] font-semibold transition-colors"
-                      >
-                        Already Paid? Verify Online Payment Status
-                      </button>
-                    )}
-                  </div>
-                )}
-
               <div className="flex items-center gap-2">
                 <CreditCard className="w-4 h-4 text-[#F97316]" />
                 <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-                  {order.sellerPaystackEnabled
-                    ? 'Or Pay Manually to Seller'
-                    : 'Direct Manual Payment Instructions'}
+                  Online Checkout (Mobile Money &amp; Card)
                 </h2>
               </div>
 
-              <p className="text-xs text-slate-700 leading-relaxed">
-                Pay <strong>GHS {order.totalAmount.toFixed(2)}</strong> directly to{' '}
-                <strong>{order.sellerBusinessName}</strong> using one of their configured methods below. Always enter{' '}
-                <strong className="font-mono">{order.orderReference}</strong> as your payment reference/narration.
-              </p>
-
-              <div className="space-y-3">
-                {order.sellerPaymentSettings?.momoEnabled && (
-                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1 min-w-0 break-words">
-                    <p className="font-bold text-[#0B1F3A]">
-                      Mobile Money ({order.sellerPaymentSettings.momoProvider})
-                    </p>
-                    <p>Account Name: {order.sellerPaymentSettings.momoAccountName}</p>
-                    <p className="font-mono font-semibold tabular-nums break-all">
-                      Number: {order.sellerPaymentSettings.momoNumber}
-                    </p>
-                    {order.sellerPaymentSettings.momoInstructions && (
-                      <p className="text-slate-600 pt-1 break-words">
-                        {order.sellerPaymentSettings.momoInstructions}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {order.sellerPaymentSettings?.bankEnabled && (
-                  <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1 min-w-0 break-words">
-                    <p className="font-bold text-[#0B1F3A]">
-                      Bank Transfer ({order.sellerPaymentSettings.bankName})
-                    </p>
-                    <p>Account Name: {order.sellerPaymentSettings.bankAccountName}</p>
-                    <p className="font-mono font-semibold tabular-nums break-all">
-                      Account No: {order.sellerPaymentSettings.bankAccountNumber}
-                    </p>
-                    {order.sellerPaymentSettings.bankBranch && (
-                      <p>Branch: {order.sellerPaymentSettings.bankBranch}</p>
-                    )}
-                    {order.sellerPaymentSettings.bankInstructions && (
-                      <p className="text-slate-600 pt-1 break-words">
-                        {order.sellerPaymentSettings.bankInstructions}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {!order.sellerPaymentSettings?.momoEnabled && !order.sellerPaymentSettings?.bankEnabled && !order.sellerPaystackEnabled && (
-                  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3">
-                    This seller has not configured Mobile Money or Bank Transfer details yet. Please contact the seller before sending payment.
-                  </p>
-                )}
+              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs flex justify-between font-bold text-[#0B1F3A]">
+                <span>Order Total</span>
+                <span className="font-mono tabular-nums">GHS {orderTotal.toFixed(2)}</span>
               </div>
 
-              {order.payment?.sellerNotes && (
-                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
-                  <strong>Seller Payment Note:</strong> {order.payment.sellerNotes}
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Pay securely with <strong>MTN MoMo</strong>, <strong>Telecel Cash</strong>,{' '}
+                <strong>AT Money</strong>, or <strong>Visa / Mastercard</strong>. After approving your MoMo PIN prompt, click{' '}
+                <strong>I Have Made Payment — Check Status</strong> below so{' '}
+                <strong>{order.sellerBusinessName}</strong> can confirm receipt.
+              </p>
+
+              {gatewayConfig.isTestMode && (
+                <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-950 space-y-1">
+                  <p className="font-bold">Test Mode Ghana MoMo Number</p>
+                  <p>
+                    Real phone numbers cannot be charged in Test Mode. Enter{' '}
+                    <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
+                      {gatewayConfig.testMomoNumber || '0551234987'}
+                    </strong>{' '}
+                    in the Paystack Mobile Money prompt (or choose Test Card), approve the test prompt, then click{' '}
+                    <strong>I Have Made Payment — Check Status</strong>.
+                  </p>
                 </div>
               )}
 
-              {reportMsg && (
-                <p className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">
-                  {reportMsg}
-                </p>
+              {order.orderStatus !== 'Cancelled' && (
+                <>
+                  {order.sellerPaystackEnabled ? (
+                    <div className="space-y-2.5">
+                      <button
+                        type="button"
+                        disabled={payingPaystack || checkingPaystack}
+                        onClick={handlePayWithPaystack}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                      >
+                        <CreditCard className="w-4 h-4" />
+                        <span>
+                          {payingPaystack
+                            ? 'Launching Secure Checkout...'
+                            : `Pay Online Now — GHS ${orderTotal.toFixed(2)}`}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={checkingPaystack || payingPaystack}
+                        onClick={handleCheckOnlinePaymentStatus}
+                        className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-60 text-white text-xs font-semibold transition-colors"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${checkingPaystack ? 'animate-spin' : ''}`} />
+                        <span>
+                          {checkingPaystack
+                            ? 'Checking Payment Status...'
+                            : 'I Have Made Payment — Check Status'}
+                        </span>
+                      </button>
+
+                      {order.payment?.paystackReference && (
+                        <p className="text-[11px] text-slate-500 text-center font-mono break-all">
+                          Active Gateway Ref: {order.payment.paystackReference}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                      <strong>{order.sellerBusinessName}</strong> has not completed automated payout linking yet. Please contact the seller via chat or WhatsApp to enable online checkout.
+                    </div>
+                  )}
+                </>
               )}
 
-              {order.payment?.status !== 'Payment Confirmed' && order.orderStatus !== 'Cancelled' && (
-                <div className="pt-1">
-                  {!showReportForm ? (
-                    <button
-                      type="button"
-                      onClick={() => openReportModal(order)}
-                      className="w-full min-h-[42px] px-4 py-2.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-semibold transition-colors"
-                    >
-                      I Have Made Manual Payment
-                    </button>
-                  ) : (
-                    <form
-                      onSubmit={handleSubmitPaymentReport}
-                      className="bg-slate-50 border border-slate-300 rounded-lg p-4 space-y-3"
-                    >
-                      <h3 className="text-xs font-bold text-[#0B1F3A]">
-                        Report Manual Payment (Awaiting Seller Verification)
-                      </h3>
-                      <div className="space-y-3">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Payment Method Used *
-                          </label>
-                          <select
-                            value={reportMethod}
-                            onChange={(e) => setReportMethod(e.target.value)}
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
-                          >
-                            {order.sellerPaymentSettings?.momoEnabled && (
-                              <option value={`Mobile Money (${order.sellerPaymentSettings.momoProvider})`}>
-                                Mobile Money ({order.sellerPaymentSettings.momoProvider})
-                              </option>
-                            )}
-                            {order.sellerPaymentSettings?.bankEnabled && (
-                              <option value={`Bank Transfer (${order.sellerPaymentSettings.bankName})`}>
-                                Bank Transfer ({order.sellerPaymentSettings.bankName})
-                              </option>
-                            )}
-                            {!order.sellerPaymentSettings?.momoEnabled &&
-                              !order.sellerPaymentSettings?.bankEnabled && (
-                                <option value="Mobile Money">Mobile Money / Direct Transfer</option>
-                              )}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Amount Paid (GHS) *
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            required
-                            value={reportAmount}
-                            onChange={(e) => setReportAmount(e.target.value)}
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Transaction Reference / ID
-                          </label>
-                          <input
-                            type="text"
-                            value={reportTxRef}
-                            onChange={(e) => setReportTxRef(e.target.value)}
-                            placeholder="MoMo / Bank Transaction ID"
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Date &amp; Time Paid
-                          </label>
-                          <input
-                            type="datetime-local"
-                            value={reportPaidAt}
-                            onChange={(e) => setReportPaidAt(e.target.value)}
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Additional Notes
-                          </label>
-                          <input
-                            type="text"
-                            value={reportNotes}
-                            onChange={(e) => setReportNotes(e.target.value)}
-                            placeholder="Sender name or number used..."
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
-                          />
-                        </div>
-                      </div>
-                      {reportErr && <p className="text-xs text-red-600">{reportErr}</p>}
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="submit"
-                          disabled={submittingReport}
-                          className="px-4 py-2 rounded-lg bg-[#0B1F3A] text-white text-xs font-semibold disabled:opacity-60"
-                        >
-                          {submittingReport ? 'Submitting...' : 'Submit Payment Report'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowReportForm(false)}
-                          className="px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </form>
-                  )}
+              {order.payment?.sellerNotes && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                  <strong>Payment Note:</strong> {order.payment.sellerNotes}
                 </div>
               )}
             </div>
@@ -1136,7 +1046,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                       {Number(order.refundRequest.amountRequested).toFixed(2)} (
                       {(order.refundRequest.paymentGateway || order.payment?.paymentGateway) === 'paystack'
                         ? 'Online'
-                        : 'Manual'}
+                        : 'Legacy'}
                       )
                     </p>
                     {order.refundRequest.sellerResponseNote && (

@@ -514,6 +514,7 @@ export function initDatabase() {
     { col: 'delivery_pin', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'delivery_confirmed_by', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'delivery_confirmed_at', def: `TEXT` },
+    { col: 'processing_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
   ];
   for (const { col, def } of missingOrderCols) {
     if (!orderCols.includes(col)) {
@@ -538,7 +539,7 @@ export function initDatabase() {
     (c) => c.name
   );
   const missingPaymentCols: Array<{ col: string; def: string }> = [
-    { col: 'payment_gateway', def: `TEXT NOT NULL DEFAULT 'manual'` },
+    { col: 'payment_gateway', def: `TEXT NOT NULL DEFAULT 'paystack'` },
     { col: 'paystack_reference', def: `TEXT` },
     { col: 'paystack_access_code', def: `TEXT` },
     { col: 'paystack_authorization_url', def: `TEXT` },
@@ -548,6 +549,8 @@ export function initDatabase() {
     { col: 'platform_fee_percent', def: `REAL NOT NULL DEFAULT 10` },
     { col: 'platform_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
     { col: 'seller_payout_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'processing_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'gateway_verified', def: `INTEGER NOT NULL DEFAULT 0` },
     { col: 'paystack_subaccount_code', def: `TEXT` },
     { col: 'paystack_refund_id', def: `TEXT` },
   ];
@@ -563,12 +566,20 @@ export function initDatabase() {
   const missingProductCols: Array<{ col: string; def: string }> = [
     { col: 'sizes_json', def: `TEXT NOT NULL DEFAULT '[]'` },
     { col: 'colors_json', def: `TEXT NOT NULL DEFAULT '[]'` },
+    { col: 'moderation_status', def: `TEXT NOT NULL DEFAULT 'Approved'` },
+    { col: 'moderation_action_by', def: `INTEGER REFERENCES users(id)` },
+    { col: 'moderation_updated_at', def: `TEXT` },
+    { col: 'prohibited_flags_json', def: `TEXT NOT NULL DEFAULT '[]'` },
+    { col: 'duplicate_of_product_id', def: `INTEGER` },
   ];
   for (const { col, def } of missingProductCols) {
     if (!productCols.includes(col)) {
       db.exec(`ALTER TABLE products ADD COLUMN ${col} ${def};`);
     }
   }
+  db.exec(
+    `UPDATE products SET moderation_status = 'Hidden' WHERE moderated_reason IS NOT NULL AND TRIM(moderated_reason) != '' AND moderation_status = 'Approved';`
+  );
 
   const orderItemCols = (db.prepare(`PRAGMA table_info(order_items)`).all() as Array<{ name: string }>).map(
     (c) => c.name

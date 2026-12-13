@@ -21,14 +21,21 @@ import {
   saveBase64Files,
 } from '../middleware.ts';
 import {
+  calculateCheckoutCharges,
   createRefund,
   generateDeliveryPin,
   isPaystackConfigured,
+  isPaystackTestMode,
   PLATFORM_FEE_PERCENT,
   resolveBankAccount,
   SELLER_AGREEMENT_VERSION,
   upsertSellerSubaccount,
 } from '../paystack.ts';
+import {
+  findDuplicateProductForSeller,
+  getModerationSettings,
+  scanProhibitedContent,
+} from '../productModeration.ts';
 
 export const sellerRouter = Router();
 
@@ -160,6 +167,609 @@ sellerRouter.get('/dashboard', (req: Request, res: Response) => {
       ...stats,
       ordersByStatus,
     },
+  });
+});
+
+function parseUtcDate(raw: unknown): Date | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  const normalized = trimmed.includes('T')
+    ? trimmed.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(trimmed)
+      ? trimmed
+      : `${trimmed}Z`
+    : `${trimmed.replace(' ', 'T')}Z`;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatUtcDayKey(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatUtcMonthKey(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function getUtcWeekStart(d: Date): Date {
+  const copy = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dayOfWeek = copy.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+  copy.setUTCDate(copy.getUTCDate() + diffToMonday);
+  return copy;
+}
+
+const MONTH_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function round2(n: number): number {
+  return Number((Number.isFinite(n) ? n : 0).toFixed(2));
+}
+
+function computeGrowthPercent(current: number, previous: number): number | null {
+  if (previous <= 0) {
+    return current > 0 ? 100 : null;
+  }
+  return Number((((current - previous) / previous) * 100).toFixed(1));
+}
+
+sellerRouter.get('/analytics', (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const rawTimeframe = String(req.query.timeframe || 'daily').toLowerCase();
+  const timeframe: 'daily' | 'weekly' | 'monthly' | 'yearly' =
+    rawTimeframe === 'weekly' || rawTimeframe === 'monthly' || rawTimeframe === 'yearly'
+      ? rawTimeframe
+      : 'daily';
+
+  const now = new Date();
+  const currentYear = now.getUTCFullYear();
+  const parsedYear = Number(req.query.year);
+  const selectedYear =
+    Number.isInteger(parsedYear) && parsedYear >= 2020 && parsedYear <= currentYear + 1
+      ? parsedYear
+      : currentYear;
+
+  const orderRows = db
+    .prepare(
+      `SELECT o.id, o.order_reference, o.buyer_id, o.buyer_name, o.total_amount,
+              o.fulfillment_method, o.order_status, o.created_at,
+              p.status AS payment_status, p.amount_confirmed, p.platform_fee_amount,
+              p.seller_payout_amount, p.verified_at,
+              rr.amount_requested AS refund_amount, rr.stage AS refund_stage
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       LEFT JOIN refund_requests rr ON rr.order_id = o.id
+       WHERE o.seller_id = ?
+       ORDER BY o.created_at DESC, o.id DESC`
+    )
+    .all(sellerId) as Array<Record<string, any>>;
+
+  const availableYearSet = new Set<number>([currentYear, selectedYear]);
+
+  type BucketAcc = {
+    ordersCount: number;
+    paidOrdersCount: number;
+    pendingOrdersCount: number;
+    cancelledOrdersCount: number;
+    grossSales: number;
+    netEarnings: number;
+    platformFees: number;
+    refundedAmount: number;
+  };
+  const emptyAcc = (): BucketAcc => ({
+    ordersCount: 0,
+    paidOrdersCount: 0,
+    pendingOrdersCount: 0,
+    cancelledOrdersCount: 0,
+    grossSales: 0,
+    netEarnings: 0,
+    platformFees: 0,
+    refundedAmount: 0,
+  });
+
+  const dayMap = new Map<string, BucketAcc>();
+  const weekMap = new Map<string, BucketAcc>();
+  const monthMap = new Map<string, BucketAcc>();
+  const yearMap = new Map<number, BucketAcc>();
+  const yearMonthNetMap = new Map<number, number[]>();
+
+  const ensureBucket = <K,>(map: Map<K, BucketAcc>, key: K): BucketAcc => {
+    let existing = map.get(key);
+    if (!existing) {
+      existing = emptyAcc();
+      map.set(key, existing);
+    }
+    return existing;
+  };
+
+  let allGross = 0;
+  let allNet = 0;
+  let allFees = 0;
+  let allPaidOrders = 0;
+  let allCancelledOrders = 0;
+  let allCompletedOrders = 0;
+  let allRefundedOrders = 0;
+  let pendingPaymentCheckCount = 0;
+  let readyToFulfillCount = 0;
+
+  const buyerOrderCounts = new Map<number, number>();
+  const fulfillmentMap = new Map<string, { ordersCount: number; grossSales: number }>();
+
+  for (const row of orderRows) {
+    const orderDate = parseUtcDate(row.created_at) || now;
+    const isPaid = row.payment_status === 'Payment Confirmed';
+    const isCancelled = row.order_status === 'Cancelled';
+    const isCompleted = row.order_status === 'Completed';
+    const isRefunded = row.payment_status === 'Refunded' || row.refund_stage === 'Refunded';
+
+    if (row.payment_status === 'Payment Reported — Awaiting Seller Verification') {
+      pendingPaymentCheckCount += 1;
+    }
+    if (['Confirmed', 'Processing', 'Ready for Pickup / Dispatch'].includes(row.order_status)) {
+      readyToFulfillCount += 1;
+    }
+
+    const baseGross = Number(row.total_amount || 0);
+    const confirmedGross = isPaid
+      ? Number(row.amount_confirmed ?? row.total_amount ?? 0)
+      : 0;
+    // Consistent seller net payout (90%) and 10% platform fee
+    const sellerNet = isPaid
+      ? Number(row.seller_payout_amount || 0) > 0
+        ? Number(row.seller_payout_amount)
+        : Number(row.total_amount || 0) * (1 - PLATFORM_FEE_PERCENT / 100)
+      : 0;
+    const platFee = isPaid
+      ? Number(row.platform_fee_amount || 0) > 0
+        ? Number(row.platform_fee_amount)
+        : Number(row.total_amount || 0) * (PLATFORM_FEE_PERCENT / 100)
+      : 0;
+    const refundedAmt = isRefunded ? Number(row.refund_amount ?? baseGross) : 0;
+
+    // Revenue date uses verified_at when paid, fallback to order created_at
+    const revDate = isPaid ? parseUtcDate(row.verified_at) || orderDate : orderDate;
+
+    availableYearSet.add(orderDate.getUTCFullYear());
+    availableYearSet.add(revDate.getUTCFullYear());
+
+    if (isPaid) {
+      allGross += confirmedGross;
+      allNet += sellerNet;
+      allFees += platFee;
+      allPaidOrders += 1;
+    }
+    if (isCancelled) allCancelledOrders += 1;
+    if (isCompleted) allCompletedOrders += 1;
+    if (isRefunded) allRefundedOrders += 1;
+
+    if (row.buyer_id && !isCancelled) {
+      buyerOrderCounts.set(Number(row.buyer_id), (buyerOrderCounts.get(Number(row.buyer_id)) || 0) + 1);
+    }
+
+    const fMethod = row.fulfillment_method || 'Delivery';
+    const fEntry = fulfillmentMap.get(fMethod) || { ordersCount: 0, grossSales: 0 };
+    fEntry.ordersCount += 1;
+    if (isPaid) fEntry.grossSales += confirmedGross;
+    fulfillmentMap.set(fMethod, fEntry);
+
+    // Order volume buckets use orderDate
+    const oDayKey = formatUtcDayKey(orderDate);
+    const oWeekKey = formatUtcDayKey(getUtcWeekStart(orderDate));
+    const oMonthKey = formatUtcMonthKey(orderDate);
+    const oYear = orderDate.getUTCFullYear();
+
+    for (const acc of [
+      ensureBucket(dayMap, oDayKey),
+      ensureBucket(weekMap, oWeekKey),
+      ensureBucket(monthMap, oMonthKey),
+      ensureBucket(yearMap, oYear),
+    ]) {
+      acc.ordersCount += 1;
+      if (row.order_status === 'Pending Seller Confirmation') acc.pendingOrdersCount += 1;
+      if (isCancelled) acc.cancelledOrdersCount += 1;
+      if (isRefunded) acc.refundedAmount += refundedAmt;
+    }
+
+    // Revenue buckets use revDate
+    if (isPaid) {
+      const rDayKey = formatUtcDayKey(revDate);
+      const rWeekKey = formatUtcDayKey(getUtcWeekStart(revDate));
+      const rMonthKey = formatUtcMonthKey(revDate);
+      const rYear = revDate.getUTCFullYear();
+      const rMonthIdx = revDate.getUTCMonth();
+
+      for (const acc of [
+        ensureBucket(dayMap, rDayKey),
+        ensureBucket(weekMap, rWeekKey),
+        ensureBucket(monthMap, rMonthKey),
+        ensureBucket(yearMap, rYear),
+      ]) {
+        acc.paidOrdersCount += 1;
+        acc.grossSales += confirmedGross;
+        acc.netEarnings += sellerNet;
+        acc.platformFees += platFee;
+      }
+
+      if (!yearMonthNetMap.has(rYear)) {
+        yearMonthNetMap.set(rYear, new Array(12).fill(0));
+      }
+      yearMonthNetMap.get(rYear)![rMonthIdx] += sellerNet;
+    }
+  }
+
+  // Period summaries: Daily (Today vs Yesterday), Weekly (This Week vs Last Week), Monthly (This Month vs Last Month), Yearly (selectedYear vs prev)
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const yesterdayUtc = new Date(todayUtc.getTime() - 86_400_000);
+  const todayAcc = dayMap.get(formatUtcDayKey(todayUtc)) || emptyAcc();
+  const yesterdayAcc = dayMap.get(formatUtcDayKey(yesterdayUtc)) || emptyAcc();
+
+  const thisWeekStart = getUtcWeekStart(now);
+  const prevWeekStart = new Date(thisWeekStart.getTime() - 7 * 86_400_000);
+  const thisWeekAcc = weekMap.get(formatUtcDayKey(thisWeekStart)) || emptyAcc();
+  const prevWeekAcc = weekMap.get(formatUtcDayKey(prevWeekStart)) || emptyAcc();
+
+  const thisMonthKey = formatUtcMonthKey(now);
+  const prevMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+  const thisMonthAcc = monthMap.get(thisMonthKey) || emptyAcc();
+  const prevMonthAcc = monthMap.get(formatUtcMonthKey(prevMonthDate)) || emptyAcc();
+
+  const selectedYearAcc = yearMap.get(selectedYear) || emptyAcc();
+  const prevYearAcc = yearMap.get(selectedYear - 1) || emptyAcc();
+
+  const toSummary = (label: string, acc: BucketAcc, prevAcc: BucketAcc) => ({
+    label,
+    grossSales: round2(acc.grossSales),
+    netEarnings: round2(acc.netEarnings),
+    platformFees: round2(acc.platformFees),
+    ordersCount: acc.ordersCount,
+    paidOrdersCount: acc.paidOrdersCount,
+    pendingOrdersCount: acc.pendingOrdersCount,
+    cancelledOrdersCount: acc.cancelledOrdersCount,
+    refundedAmount: round2(acc.refundedAmount),
+    aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+    previousGrossSales: round2(prevAcc.grossSales),
+    growthPercent: computeGrowthPercent(acc.grossSales, prevAcc.grossSales),
+  });
+
+  // Build continuous time series based on selected timeframe
+  const series: Array<{
+    key: string;
+    label: string;
+    shortLabel: string;
+    ordersCount: number;
+    paidOrdersCount: number;
+    grossSales: number;
+    netEarnings: number;
+    platformFees: number;
+    aov: number;
+  }> = [];
+
+  if (timeframe === 'daily') {
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(todayUtc.getTime() - i * 86_400_000);
+      const key = formatUtcDayKey(d);
+      const acc = dayMap.get(key) || emptyAcc();
+      const mName = MONTH_SHORT_NAMES[d.getUTCMonth()];
+      const dayNum = String(d.getUTCDate()).padStart(2, '0');
+      series.push({
+        key,
+        label: `${mName} ${dayNum}, ${d.getUTCFullYear()}`,
+        shortLabel: `${mName} ${dayNum}`,
+        ordersCount: acc.ordersCount,
+        paidOrdersCount: acc.paidOrdersCount,
+        grossSales: round2(acc.grossSales),
+        netEarnings: round2(acc.netEarnings),
+        platformFees: round2(acc.platformFees),
+        aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+      });
+    }
+  } else if (timeframe === 'weekly') {
+    for (let i = 11; i >= 0; i--) {
+      const wStart = new Date(thisWeekStart.getTime() - i * 7 * 86_400_000);
+      const key = formatUtcDayKey(wStart);
+      const acc = weekMap.get(key) || emptyAcc();
+      const mName = MONTH_SHORT_NAMES[wStart.getUTCMonth()];
+      const dayNum = String(wStart.getUTCDate()).padStart(2, '0');
+      series.push({
+        key,
+        label: `Week of ${mName} ${dayNum}, ${wStart.getUTCFullYear()}`,
+        shortLabel: `${mName} ${dayNum}`,
+        ordersCount: acc.ordersCount,
+        paidOrdersCount: acc.paidOrdersCount,
+        grossSales: round2(acc.grossSales),
+        netEarnings: round2(acc.netEarnings),
+        platformFees: round2(acc.platformFees),
+        aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+      });
+    }
+  } else if (timeframe === 'monthly') {
+    for (let i = 11; i >= 0; i--) {
+      const mDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      const key = formatUtcMonthKey(mDate);
+      const acc = monthMap.get(key) || emptyAcc();
+      const mName = MONTH_SHORT_NAMES[mDate.getUTCMonth()];
+      series.push({
+        key,
+        label: `${mName} ${mDate.getUTCFullYear()}`,
+        shortLabel: mName,
+        ordersCount: acc.ordersCount,
+        paidOrdersCount: acc.paidOrdersCount,
+        grossSales: round2(acc.grossSales),
+        netEarnings: round2(acc.netEarnings),
+        platformFees: round2(acc.platformFees),
+        aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+      });
+    }
+  } else {
+    // Yearly / Year-End Jan–Dec breakdown for selectedYear
+    for (let m = 0; m < 12; m++) {
+      const mDate = new Date(Date.UTC(selectedYear, m, 1));
+      const key = formatUtcMonthKey(mDate);
+      const acc = monthMap.get(key) || emptyAcc();
+      const mName = MONTH_SHORT_NAMES[m];
+      series.push({
+        key,
+        label: `${mName} ${selectedYear}`,
+        shortLabel: mName,
+        ordersCount: acc.ordersCount,
+        paidOrdersCount: acc.paidOrdersCount,
+        grossSales: round2(acc.grossSales),
+        netEarnings: round2(acc.netEarnings),
+        platformFees: round2(acc.platformFees),
+        aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+      });
+    }
+  }
+
+  const availableYears = Array.from(availableYearSet).sort((a, b) => b - a);
+  const yearlyComparison = availableYears.map((yr) => {
+    const acc = yearMap.get(yr) || emptyAcc();
+    const monthNets = yearMonthNetMap.get(yr) || new Array(12).fill(0);
+    let bestMonthIdx = -1;
+    let bestMonthVal = 0;
+    for (let i = 0; i < 12; i++) {
+      if (monthNets[i] > bestMonthVal) {
+        bestMonthVal = monthNets[i];
+        bestMonthIdx = i;
+      }
+    }
+    const eligibleOrders = Math.max(0, acc.ordersCount - acc.cancelledOrdersCount);
+    return {
+      year: yr,
+      ordersCount: acc.ordersCount,
+      paidOrdersCount: acc.paidOrdersCount,
+      cancelledOrdersCount: acc.cancelledOrdersCount,
+      grossSales: round2(acc.grossSales),
+      netEarnings: round2(acc.netEarnings),
+      platformFees: round2(acc.platformFees),
+      refundedAmount: round2(acc.refundedAmount),
+      aov: acc.paidOrdersCount > 0 ? round2(acc.grossSales / acc.paidOrdersCount) : 0,
+      completionRate: eligibleOrders > 0 ? Number(((acc.paidOrdersCount / eligibleOrders) * 100).toFixed(1)) : 0,
+      bestMonthLabel: bestMonthIdx >= 0 ? `${MONTH_SHORT_NAMES[bestMonthIdx]} ${yr}` : null,
+      bestMonthNetEarnings: round2(bestMonthVal),
+    };
+  });
+
+  // Top products by confirmed revenue + stock health
+  const topProductRows = db
+    .prepare(
+      `SELECT pr.id AS productId,
+              pr.title,
+              COALESCE(c.name, 'General') AS categoryName,
+              pr.stock AS currentStock,
+              pr.published AS published,
+              COALESCE(SUM(CASE WHEN p.status = 'Payment Confirmed' THEN oi.quantity ELSE 0 END), 0) AS unitsSold,
+              COUNT(DISTINCT CASE WHEN p.status = 'Payment Confirmed' THEN o.id ELSE NULL END) AS ordersCount,
+              COALESCE(SUM(CASE WHEN p.status = 'Payment Confirmed' THEN (CASE WHEN oi.final_line_total > 0 THEN oi.final_line_total ELSE oi.line_total END) ELSE 0 END), 0) AS grossSales
+       FROM products pr
+       LEFT JOIN categories c ON c.id = pr.category_id
+       LEFT JOIN order_items oi ON oi.product_id = pr.id
+       LEFT JOIN orders o ON o.id = oi.order_id AND o.seller_id = pr.seller_id
+       LEFT JOIN payments p ON p.order_id = o.id
+       WHERE pr.seller_id = ?
+       GROUP BY pr.id
+       ORDER BY grossSales DESC, unitsSold DESC, pr.id DESC
+       LIMIT 8`
+    )
+    .all(sellerId) as Array<Record<string, any>>;
+
+  const topProducts = topProductRows.map((r) => {
+    const gross = round2(Number(r.grossSales || 0));
+    return {
+      productId: Number(r.productId),
+      title: String(r.title || ''),
+      categoryName: String(r.categoryName || 'General'),
+      unitsSold: Number(r.unitsSold || 0),
+      ordersCount: Number(r.ordersCount || 0),
+      grossSales: gross,
+      netEarnings: round2(gross * (1 - PLATFORM_FEE_PERCENT / 100)),
+      currentStock: Number(r.currentStock || 0),
+      published: Boolean(r.published),
+    };
+  });
+
+  // Category revenue mix
+  const catRows = db
+    .prepare(
+      `SELECT COALESCE(c.name, 'General') AS categoryName,
+              COALESCE(SUM(oi.quantity), 0) AS unitsSold,
+              COUNT(DISTINCT o.id) AS ordersCount,
+              COALESCE(SUM(CASE WHEN oi.final_line_total > 0 THEN oi.final_line_total ELSE oi.line_total END), 0) AS grossSales
+       FROM order_items oi
+       JOIN orders o ON o.id = oi.order_id
+       JOIN payments p ON p.order_id = o.id
+       LEFT JOIN products pr ON pr.id = oi.product_id
+       LEFT JOIN categories c ON c.id = pr.category_id
+       WHERE o.seller_id = ? AND p.status = 'Payment Confirmed'
+       GROUP BY COALESCE(c.name, 'General')
+       ORDER BY grossSales DESC`
+    )
+    .all(sellerId) as Array<Record<string, any>>;
+
+  const totalCategoryGross = catRows.reduce((acc, r) => acc + Number(r.grossSales || 0), 0);
+  const categoryPerformance = catRows.map((r) => {
+    const gross = round2(Number(r.grossSales || 0));
+    return {
+      categoryName: String(r.categoryName || 'General'),
+      unitsSold: Number(r.unitsSold || 0),
+      ordersCount: Number(r.ordersCount || 0),
+      grossSales: gross,
+      netEarnings: round2(gross * (1 - PLATFORM_FEE_PERCENT / 100)),
+      sharePercent: totalCategoryGross > 0 ? Number(((gross / totalCategoryGross) * 100).toFixed(1)) : 0,
+    };
+  });
+
+  const stockHealth = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN stock > 0 AND stock <= 5 THEN 1 ELSE 0 END) AS lowStockCount,
+         SUM(CASE WHEN stock <= 0 THEN 1 ELSE 0 END) AS outOfStockCount
+       FROM products
+       WHERE seller_id = ? AND published = 1`
+    )
+    .get(sellerId) as { lowStockCount: number | null; outOfStockCount: number | null };
+
+  const reviewHealth = db
+    .prepare(
+      `SELECT COUNT(*) AS totalReviews, COALESCE(AVG(r.rating), 0) AS averageRating
+       FROM reviews r
+       JOIN products pr ON pr.id = r.product_id
+       WHERE pr.seller_id = ?`
+    )
+    .get(sellerId) as { totalReviews: number; averageRating: number };
+
+  const uniqueBuyers = buyerOrderCounts.size;
+  let repeatBuyers = 0;
+  for (const count of buyerOrderCounts.values()) {
+    if (count >= 2) repeatBuyers += 1;
+  }
+
+  const totalOrdersCount = orderRows.length;
+  const nonCancelledCount = Math.max(0, totalOrdersCount - allCancelledOrders);
+  const fulfillmentBreakdown = Array.from(fulfillmentMap.entries()).map(([method, data]) => ({
+    method,
+    ordersCount: data.ordersCount,
+    grossSales: round2(data.grossSales),
+    sharePercent: totalOrdersCount > 0 ? Number(((data.ordersCount / totalOrdersCount) * 100).toFixed(1)) : 0,
+  }));
+
+  const recentTransactions = orderRows.slice(0, 8).map((row) => {
+    const isPaid = row.payment_status === 'Payment Confirmed';
+    const net = isPaid
+      ? Number(row.seller_payout_amount || 0) > 0
+        ? Number(row.seller_payout_amount)
+        : Number(row.total_amount || 0) * (1 - PLATFORM_FEE_PERCENT / 100)
+      : Number(row.total_amount || 0) * (1 - PLATFORM_FEE_PERCENT / 100);
+    return {
+      orderId: Number(row.id),
+      orderReference: String(row.order_reference || ''),
+      buyerFirstName: String(row.buyer_name || 'Customer').trim().split(/\s+/)[0] || 'Customer',
+      totalAmount: round2(Number(row.total_amount || 0)),
+      netEarnings: round2(net),
+      paymentStatus: String(row.payment_status || 'Not Reported'),
+      orderStatus: String(row.order_status || 'Pending Seller Confirmation'),
+      fulfillmentMethod: String(row.fulfillment_method || 'Delivery'),
+      createdAt: String(row.created_at || ''),
+    };
+  });
+
+  // Factual strategic business insights (derived strictly from live SQLite totals)
+  const strategicInsights: string[] = [];
+  const monthSummary = toSummary('This Month', thisMonthAcc, prevMonthAcc);
+  const weekSummary = toSummary('This Week', thisWeekAcc, prevWeekAcc);
+  const yearSummary = toSummary(`Year ${selectedYear}`, selectedYearAcc, prevYearAcc);
+
+  if (monthSummary.growthPercent !== null && monthSummary.previousGrossSales > 0) {
+    strategicInsights.push(
+      `Monthly gross sales are ${monthSummary.growthPercent >= 0 ? 'up' : 'down'} ${Math.abs(
+        monthSummary.growthPercent
+      )}% (GHS ${monthSummary.grossSales.toFixed(2)} vs GHS ${monthSummary.previousGrossSales.toFixed(
+        2
+      )} last month).`
+    );
+  } else if (monthSummary.grossSales > 0) {
+    strategicInsights.push(
+      `You have generated GHS ${monthSummary.netEarnings.toFixed(2)} in net seller earnings across ${monthSummary.paidOrdersCount} confirmed order(s) this month.`
+    );
+  }
+
+  if (topProducts.length > 0 && topProducts[0].grossSales > 0) {
+    strategicInsights.push(
+      `Top performer "${topProducts[0].title}" leads your catalog with GHS ${topProducts[0].netEarnings.toFixed(
+        2
+      )} net earnings (${topProducts[0].unitsSold} unit(s) sold).`
+    );
+  }
+
+  if (uniqueBuyers > 0) {
+    const repeatPct = Number(((repeatBuyers / uniqueBuyers) * 100).toFixed(1));
+    strategicInsights.push(
+      `${repeatBuyers} of ${uniqueBuyers} buyer(s) (${repeatPct}%) are repeat customers.`
+    );
+  }
+
+  const lowCount = Number(stockHealth?.lowStockCount || 0);
+  const outCount = Number(stockHealth?.outOfStockCount || 0);
+  if (outCount > 0 || lowCount > 0) {
+    strategicInsights.push(
+      `Inventory alert: ${outCount} published product(s) are out of stock and ${lowCount} have 5 or fewer units left.`
+    );
+  }
+
+  if (pendingPaymentCheckCount > 0) {
+    strategicInsights.push(
+      `${pendingPaymentCheckCount} verified online payment(s) are waiting for your final confirmation in Orders & Payments.`
+    );
+  }
+
+  return res.json({
+    generatedAt: now.toISOString(),
+    timeframe,
+    selectedYear,
+    availableYears,
+    summaries: {
+      daily: toSummary('Today', todayAcc, yesterdayAcc),
+      weekly: weekSummary,
+      monthly: monthSummary,
+      yearly: yearSummary,
+      allTime: {
+        grossSales: round2(allGross),
+        netEarnings: round2(allNet),
+        platformFees: round2(allFees),
+        ordersCount: totalOrdersCount,
+        paidOrdersCount: allPaidOrders,
+        aov: allPaidOrders > 0 ? round2(allGross / allPaidOrders) : 0,
+      },
+    },
+    series,
+    yearlyComparison,
+    topProducts,
+    categoryPerformance,
+    fulfillmentBreakdown,
+    customerMetrics: {
+      uniqueBuyers,
+      repeatBuyers,
+      repeatRatePercent: uniqueBuyers > 0 ? Number(((repeatBuyers / uniqueBuyers) * 100).toFixed(1)) : 0,
+      averageRating: Number(Number(reviewHealth?.averageRating || 0).toFixed(2)),
+      totalReviews: Number(reviewHealth?.totalReviews || 0),
+    },
+    operationalHealth: {
+      paymentConfirmationRate:
+        nonCancelledCount > 0 ? Number(((allPaidOrders / nonCancelledCount) * 100).toFixed(1)) : 0,
+      orderCompletionRate:
+        nonCancelledCount > 0 ? Number(((allCompletedOrders / nonCancelledCount) * 100).toFixed(1)) : 0,
+      refundRate: allPaidOrders > 0 ? Number(((allRefundedOrders / allPaidOrders) * 100).toFixed(1)) : 0,
+      cancelledOrdersCount: allCancelledOrders,
+      lowStockCount: lowCount,
+      outOfStockCount: outCount,
+      pendingPaymentCheckCount,
+      readyToFulfillCount,
+    },
+    recentTransactions,
+    strategicInsights,
   });
 });
 
@@ -742,8 +1352,13 @@ sellerRouter.put('/payment-settings', async (req: Request, res: Response) => {
       });
     }
     try {
-      const resolved = await resolveBankAccount(paystackSettlementAccountNumber, paystackSettlementBankCode);
-      paystackAccountName = resolved.accountName || paystackAccountName;
+      const fallbackName = profile.legal_name || profile.business_name || req.authUser!.fullName;
+      const resolved = await resolveBankAccount(
+        paystackSettlementAccountNumber,
+        paystackSettlementBankCode,
+        fallbackName
+      );
+      paystackAccountName = resolved.accountName || paystackAccountName || fallbackName;
 
       const sub = await upsertSellerSubaccount({
         existingSubaccountCode: profile.paystack_subaccount_code,
@@ -792,7 +1407,7 @@ sellerRouter.put('/payment-settings', async (req: Request, res: Response) => {
     actorEmail: profile.email,
     actorRole: 'seller',
     eventType: 'seller_payment_settings_updated',
-    summary: `${profile.business_name} updated payment receiving & settlement settings`,
+    summary: `${profile.business_name} updated payout settlement settings`,
     details: [
       paystackSettlementBankCode ? `Settlement BankCode: ${paystackSettlementBankCode}` : '',
       momoEnabled ? `MoMo: ${momoProvider}` : '',
@@ -806,7 +1421,7 @@ sellerRouter.put('/payment-settings', async (req: Request, res: Response) => {
   return res.json({
     message: paystackSettlementBankCode
       ? `Automated payout account synced (${PLATFORM_FEE_PERCENT}% commission split) and payout settings saved.`
-      : 'Payment receiving details saved successfully.',
+      : 'Payout settings saved successfully.',
     profile: refreshed ? formatSellerProfile(refreshed) : null,
   });
 });
@@ -836,7 +1451,8 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
   }
 
   try {
-    const resolved = await resolveBankAccount(accountNumber, bankCode);
+    const fallbackName = profile.legal_name || profile.business_name || req.authUser!.fullName;
+    const resolved = await resolveBankAccount(accountNumber, bankCode, fallbackName);
     const sub = await upsertSellerSubaccount({
       existingSubaccountCode: profile.paystack_subaccount_code,
       businessName: profile.business_name,
@@ -846,6 +1462,8 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
       primaryContactName: profile.legal_name,
       primaryContactPhone: profile.phone,
     });
+
+    const usedTestFallback = Boolean(resolved.testModeFallback || sub.testModeFallback);
 
     db.transaction(() => {
       db.prepare(
@@ -883,7 +1501,9 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
         profile.application_status,
         profile.verified_badge,
         profile.physical_inspection_conducted,
-        `Linked Payout Account ${sub.subaccountCode} (${resolved.accountName}) at ${PLATFORM_FEE_PERCENT}% AIDOOMART commission split.`
+        `Linked Payout Account ${sub.subaccountCode} (${resolved.accountName}) at ${PLATFORM_FEE_PERCENT}% AIDOOMART commission split.${
+          usedTestFallback ? ' (Paystack Test Mode fallback enabled)' : ''
+        }`
       );
 
       recordActivityLog({
@@ -898,9 +1518,13 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
 
     const refreshed = getSellerProfileRow(sellerId);
     return res.json({
-      message: `Automated payout account ${sub.subaccountCode} verified and linked!`,
+      message: usedTestFallback
+        ? `Test Mode payout account ${sub.subaccountCode} linked successfully! Your MoMo/account (${accountNumber}) is saved and ready for split online checkout tests.`
+        : `Automated payout account ${sub.subaccountCode} verified and linked!`,
       subaccountCode: sub.subaccountCode,
       accountName: resolved.accountName,
+      testModeFallback: usedTestFallback,
+      isTestMode: isPaystackTestMode(),
       profile: refreshed ? formatSellerProfile(refreshed) : null,
     });
   } catch (err: any) {
@@ -941,6 +1565,9 @@ sellerRouter.get('/products', (req: Request, res: Response) => {
       images: JSON.parse(r.images_json || '[]'),
       published: Boolean(r.published),
       moderatedReason: r.moderated_reason,
+      moderationStatus: r.moderation_status || (r.moderated_reason ? 'Hidden' : 'Approved'),
+      prohibitedFlags: JSON.parse(r.prohibited_flags_json || '[]'),
+      duplicateOfProductId: r.duplicate_of_product_id || null,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     })),
@@ -995,7 +1622,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
   const categoryId = parsePositiveIntId(req.body?.categoryId);
   const price = Number(req.body?.price);
   const stock = Math.floor(Number(req.body?.stock));
-  const published = req.body?.published === false ? 0 : 1;
+  let published = req.body?.published === false ? 0 : 1;
   const sizes = Array.isArray(req.body?.sizes)
     ? req.body.sizes.map((v: unknown) => sanitizeText(v, 40)).filter(Boolean)
     : [];
@@ -1014,7 +1641,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
   if (!title || !description) {
     return res.status(400).json({ error: 'Product name and description are required.' });
   }
-  if (!Number.isFinite(categoryId)) {
+  if (!categoryId) {
     return res.status(400).json({ error: 'Please select a valid category.' });
   }
   if (!Number.isFinite(price) || price <= 0) {
@@ -1024,15 +1651,74 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
   }
 
-  const cat = db.prepare(`SELECT id FROM categories WHERE id = ? AND active = 1`).get(categoryId);
+  const cat = db.prepare(`SELECT id, name FROM categories WHERE id = ? AND active = 1`).get(categoryId) as
+    | { id: number; name: string }
+    | undefined;
   if (!cat) {
     return res.status(400).json({ error: 'Selected category does not exist.' });
   }
 
+  const modSettings = getModerationSettings();
+  const prohibitedMatches = scanProhibitedContent(
+    title,
+    description,
+    cat.name,
+    modSettings.prohibitedKeywords
+  );
+
+  if (prohibitedMatches.length > 0 && modSettings.prohibitedAutoAction === 'block') {
+    recordActivityLog({
+      actorUserId: sellerId,
+      actorEmail: req.authUser!.email,
+      actorRole: 'seller',
+      eventType: 'prohibited_product_blocked',
+      summary: `Blocked prohibited listing attempt "${title}" by ${profile.business_name}`,
+      details: `Matched prohibited keywords: ${prohibitedMatches.join(', ')}`,
+    });
+    return res.status(400).json({
+      error: `Prohibited item policy: listings referencing restricted terms (${prohibitedMatches.join(', ')}) are not allowed on AIDOOMART.`,
+    });
+  }
+
+  if (modSettings.autoRemoveDuplicates) {
+    const duplicate = findDuplicateProductForSeller({
+      sellerId,
+      title,
+      categoryId,
+      price: Number(price.toFixed(2)),
+      images,
+    });
+    if (duplicate) {
+      recordActivityLog({
+        actorUserId: sellerId,
+        actorEmail: req.authUser!.email,
+        actorRole: 'seller',
+        eventType: 'duplicate_product_blocked',
+        summary: `Blocked duplicate listing "${title}" by ${profile.business_name}`,
+        details: `Duplicates listing #${duplicate.originalId} ("${duplicate.originalTitle}") — ${duplicate.reason}`,
+      });
+      return res.status(409).json({
+        error: `Duplicate product blocked: this matches your existing listing "${duplicate.originalTitle}" (ID #${duplicate.originalId}) — ${duplicate.reason}. Please edit the existing product instead of uploading a duplicate.`,
+      });
+    }
+  }
+
+  let moderationStatus = 'Approved';
+  let moderatedReason: string | null = null;
+  if (prohibitedMatches.length > 0 && modSettings.prohibitedAutoAction === 'flag') {
+    published = 0;
+    moderationStatus = 'Flagged';
+    moderatedReason = `Automatically held for Administrator prohibited-item review (matched: ${prohibitedMatches.join(', ')}).`;
+  }
+
   const result = db
     .prepare(
-      `INSERT INTO products (seller_id, category_id, title, description, price, stock, sizes_json, colors_json, variations_json, images_json, published)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO products (
+         seller_id, category_id, title, description, price, stock,
+         sizes_json, colors_json, variations_json, images_json, published,
+         moderated_reason, moderation_status, prohibited_flags_json
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       sellerId,
@@ -1045,10 +1731,42 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
       JSON.stringify(colors),
       JSON.stringify(variations),
       JSON.stringify(images),
-      published
+      published,
+      moderatedReason,
+      moderationStatus,
+      JSON.stringify(prohibitedMatches)
     );
 
-  return res.status(201).json({ message: 'Product saved.', id: Number(result.lastInsertRowid) });
+  const newProductId = Number(result.lastInsertRowid);
+
+  if (moderationStatus === 'Flagged') {
+    const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin'`).all() as Array<{ id: number }>;
+    for (const adm of admins) {
+      createNotification({
+        userId: adm.id,
+        title: 'Flagged Product Needs Review',
+        message: `${profile.business_name} submitted "${title}" which matched prohibited keywords (${prohibitedMatches.join(', ')}).`,
+        link: '/admin?tab=products',
+        type: 'product_moderation',
+      });
+    }
+    void sendAdminAlertEmail({
+      subject: `AIDOOMART Moderation Alert: Flagged Listing from ${profile.business_name}`,
+      eventType: 'admin_prohibited_flag_alert',
+      headline: 'Prohibited Keyword Match Detected',
+      bodyHtml: `<p>Seller <strong>${escapeHtml(profile.business_name)}</strong> submitted product <strong>${escapeHtml(title)}</strong> (#${newProductId}), which matched prohibited terms: <strong>${escapeHtml(prohibitedMatches.join(', '))}</strong>.</p><p>The listing has been automatically hidden from shoppers pending your review.</p>`,
+      ctaLabel: 'Review in Admin Dashboard',
+      ctaUrl: `${getAppBaseUrl(req)}/admin?tab=products`,
+    });
+    return res.status(201).json({
+      message: 'Product saved and automatically held for Administrator compliance review before appearing to shoppers.',
+      id: newProductId,
+      moderationStatus,
+      moderatedReason,
+    });
+  }
+
+  return res.status(201).json({ message: 'Product saved.', id: newProductId });
 });
 
 sellerRouter.put('/products/:id', (req: Request, res: Response) => {
@@ -1078,7 +1796,7 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
     req.body?.categoryId !== undefined ? parsePositiveIntId(req.body.categoryId) : Number(existing.category_id);
   const price = req.body?.price !== undefined ? Number(req.body.price) : Number(existing.price);
   const stock = req.body?.stock !== undefined ? Math.floor(Number(req.body.stock)) : Number(existing.stock);
-  const published =
+  let published =
     typeof req.body?.published === 'boolean' ? (req.body.published ? 1 : 0) : existing.published;
   if (published === 1 && !profile.agreement_accepted) {
     return res.status(403).json({
@@ -1103,7 +1821,9 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   if (!categoryId) {
     return res.status(400).json({ error: 'Please select a valid category.' });
   }
-  const cat = db.prepare(`SELECT id FROM categories WHERE id = ? AND active = 1`).get(categoryId);
+  const cat = db.prepare(`SELECT id, name FROM categories WHERE id = ? AND active = 1`).get(categoryId) as
+    | { id: number; name: string }
+    | undefined;
   if (!cat) {
     return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
   }
@@ -1112,10 +1832,61 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid price or stock value.' });
   }
 
+  const modSettings = getModerationSettings();
+  const prohibitedMatches = scanProhibitedContent(
+    title,
+    description,
+    cat.name,
+    modSettings.prohibitedKeywords
+  );
+
+  if (prohibitedMatches.length > 0 && modSettings.prohibitedAutoAction === 'block') {
+    return res.status(400).json({
+      error: `Prohibited item policy: listings referencing restricted terms (${prohibitedMatches.join(', ')}) cannot be saved on AIDOOMART.`,
+    });
+  }
+
+  if (modSettings.autoRemoveDuplicates) {
+    const duplicate = findDuplicateProductForSeller({
+      sellerId,
+      title,
+      categoryId,
+      price: Number(price.toFixed(2)),
+      images,
+      excludeProductId: productId,
+    });
+    if (duplicate) {
+      return res.status(409).json({
+        error: `Duplicate product blocked: this update matches your existing listing "${duplicate.originalTitle}" (ID #${duplicate.originalId}) — ${duplicate.reason}.`,
+      });
+    }
+  }
+
+  let moderationStatus: string = existing.moderation_status || (existing.moderated_reason ? 'Hidden' : 'Approved');
+  let moderatedReason: string | null = existing.moderated_reason || null;
+  let prohibitedFlagsJson = JSON.stringify(prohibitedMatches);
+
+  if (prohibitedMatches.length > 0 && modSettings.prohibitedAutoAction === 'flag') {
+    published = 0;
+    moderationStatus = 'Flagged';
+    moderatedReason = `Automatically held for Administrator prohibited-item review (matched: ${prohibitedMatches.join(', ')}).`;
+  } else if (
+    existing.moderated_reason &&
+    ['Takedown Requested', 'Removed - Prohibited', 'Flagged'].includes(moderationStatus) &&
+    req.body?.title !== undefined
+  ) {
+    // Keep hidden until Admin explicitly clears moderation after seller revises a flagged/takedown listing
+    published = 0;
+    moderationStatus = 'Flagged';
+    moderatedReason = `Seller updated listing after moderation notice (${existing.moderated_reason}). Awaiting Administrator re-approval.`;
+  }
+
   db.prepare(
     `UPDATE products
      SET category_id = ?, title = ?, description = ?, price = ?, stock = ?,
-         sizes_json = ?, colors_json = ?, variations_json = ?, images_json = ?, published = ?, updated_at = datetime('now')
+         sizes_json = ?, colors_json = ?, variations_json = ?, images_json = ?, published = ?,
+         moderated_reason = ?, moderation_status = ?, prohibited_flags_json = ?,
+         updated_at = datetime('now')
      WHERE id = ? AND seller_id = ?`
   ).run(
     categoryId,
@@ -1128,9 +1899,20 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
     JSON.stringify(variations),
     JSON.stringify(images),
     published,
+    moderatedReason,
+    moderationStatus,
+    prohibitedFlagsJson,
     productId,
     sellerId
   );
+
+  if (moderationStatus === 'Flagged' && moderatedReason) {
+    return res.json({
+      message: 'Product updated and held for Administrator review before appearing publicly.',
+      moderationStatus,
+      moderatedReason,
+    });
+  }
 
   return res.json({ message: 'Product updated.' });
 });
@@ -1249,6 +2031,10 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
       subtotalAmount: Number(r.subtotal_amount),
       discountAmount: Number(r.discount_amount),
       totalAmount: Number(r.total_amount),
+      processingFeeAmount: Number(r.processing_fee_amount ?? payment?.processing_fee_amount ?? 0),
+      totalPayableWithFee: Number(
+        payment?.amount_due ?? Number(r.total_amount) + Number(r.processing_fee_amount ?? 0)
+      ),
       orderStatus: r.order_status,
       trackingStage: r.tracking_stage || 'Order Placed',
       trackingLocation: r.tracking_location || '',
@@ -1273,7 +2059,9 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
             amountReported: payment.amount_reported !== null ? Number(payment.amount_reported) : null,
             amountConfirmed: payment.amount_confirmed !== null ? Number(payment.amount_confirmed) : null,
             paymentMethod: payment.payment_method,
-            paymentGateway: payment.payment_gateway || 'manual',
+            paymentGateway: payment.payment_gateway || 'paystack',
+            gatewayVerified: Boolean(payment.gateway_verified),
+            processingFeeAmount: Number(payment.processing_fee_amount ?? 0),
             paystackReference: payment.paystack_reference || null,
             paystackChannel: payment.paystack_channel || null,
             paystackPaidAt: payment.paystack_paid_at || null,
@@ -1689,7 +2477,8 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
 
   const row = db
     .prepare(
-      `SELECT p.*, o.buyer_email, o.buyer_name, o.order_status, sp.business_name
+      `SELECT p.*, o.buyer_email, o.buyer_name, o.order_status, o.total_amount AS order_total_amount,
+              o.tracking_location, o.delivery_pin, sp.business_name
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        JOIN seller_profiles sp ON sp.user_id = p.seller_id
@@ -1702,26 +2491,40 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
   }
   if (row.payment_gateway === 'paystack' && row.status === 'Payment Confirmed') {
     return res.status(400).json({
-      error: 'Online payments are verified automatically and cannot be overridden manually.',
+      error: 'Online payment has already been confirmed.',
+    });
+  }
+  if (decision === 'confirm' && row.payment_gateway === 'paystack' && !row.gateway_verified) {
+    return res.status(400).json({
+      error:
+        'Online payment has not been verified by the payment gateway yet. Ask the buyer to complete Mobile Money / Card payment and click "I Have Made Payment — Check Status".',
     });
   }
   if (decision === 'confirm' && row.order_status === 'Cancelled') {
     return res.status(400).json({ error: 'Cannot confirm payment on a cancelled order.' });
   }
 
+  const baseOrderTotal = Number(row.order_total_amount || row.amount_due || 0);
+  const charges = calculateCheckoutCharges(baseOrderTotal);
   const confirmedAmt =
     decision === 'confirm'
-      ? Number((amountConfirmedRaw && amountConfirmedRaw > 0 ? amountConfirmedRaw : row.amount_due).toFixed(2))
+      ? Number(
+          (amountConfirmedRaw && amountConfirmedRaw > 0
+            ? amountConfirmedRaw
+            : row.amount_reported || row.amount_due
+          ).toFixed(2)
+        )
       : row.amount_confirmed;
 
   const platformFeeAmount =
-    decision === 'confirm' && confirmedAmt
-      ? Number(((Number(confirmedAmt) * PLATFORM_FEE_PERCENT) / 100).toFixed(2))
+    decision === 'confirm'
+      ? Number(row.platform_fee_amount > 0 ? row.platform_fee_amount : charges.platformFeeAmount)
       : Number(row.platform_fee_amount || 0);
   const sellerPayoutAmount =
-    decision === 'confirm' && confirmedAmt
-      ? Number((Number(confirmedAmt) - platformFeeAmount).toFixed(2))
+    decision === 'confirm'
+      ? Number(row.seller_payout_amount > 0 ? row.seller_payout_amount : charges.sellerPayoutAmount)
       : Number(row.seller_payout_amount || 0);
+  const deliveryPin = row.delivery_pin || generateDeliveryPin();
 
   db.transaction(() => {
     db.prepare(
@@ -1737,9 +2540,27 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
       platformFeeAmount,
       sellerPayoutAmount,
       seller.id,
-      sellerNotes || null,
+      sellerNotes || row.seller_notes || null,
       row.id
     );
+
+    if (decision === 'confirm' && row.order_status === 'Pending Seller Confirmation') {
+      db.prepare(
+        `UPDATE orders
+         SET order_status = 'Confirmed', tracking_stage = 'Confirmed & Preparing', delivery_pin = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(deliveryPin, orderId);
+
+      db.prepare(
+        `INSERT INTO order_tracking_events (order_id, stage, location, note, actor_user_id)
+         VALUES (?, 'Confirmed & Preparing', ?, ?, ?)`
+      ).run(
+        orderId,
+        row.tracking_location || 'Seller Storefront',
+        `Seller confirmed online payment receipt (GHS ${Number(confirmedAmt || 0).toFixed(2)}). Order accepted for preparation.`,
+        seller.id
+      );
+    }
 
     db.prepare(
       `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -1749,33 +2570,68 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
       mapped.action,
       mapped.status,
       seller.id,
-      sellerNotes || `${mapped.action}${confirmedAmt ? ` (GHS ${Number(confirmedAmt).toFixed(2)})` : ''}`
+      sellerNotes ||
+        `${mapped.action}${confirmedAmt ? ` (GHS ${Number(confirmedAmt).toFixed(2)})` : ''}.`
     );
 
     createNotification({
       userId: row.buyer_id,
-      title: `Payment Status: ${row.order_reference}`,
-      message: `${row.business_name} updated payment status to: ${mapped.status}.`,
+      title:
+        decision === 'confirm'
+          ? `Payment & Order Confirmed: ${row.order_reference}`
+          : `Payment Status: ${row.order_reference}`,
+      message:
+        decision === 'confirm'
+          ? `${row.business_name} confirmed your payment and accepted your order! Your Delivery PIN is now active in Order Details.`
+          : `${row.business_name} updated payment status to: ${mapped.status}.`,
       link: `/buyer-dashboard/orders/${orderId}`,
-      type: 'payment_update',
+      type: decision === 'confirm' ? 'payment_confirmed' : 'payment_update',
     });
   })();
 
   await sendTransactionalEmail({
     toEmail: row.buyer_email,
     toName: row.buyer_name,
-    subject: `Payment Status Update for ${row.order_reference}`,
-    eventType: 'buyer_payment_update',
-    headline: `Payment Update: ${row.order_reference}`,
+    subject:
+      decision === 'confirm'
+        ? `Order Confirmed & Delivery PIN Ready — ${row.order_reference}`
+        : `Payment Status Update for ${row.order_reference}`,
+    eventType: decision === 'confirm' ? 'buyer_payment_confirmed_pin' : 'buyer_payment_update',
+    headline:
+      decision === 'confirm'
+        ? `Order & Payment Confirmed: ${row.order_reference}`
+        : `Payment Update: ${row.order_reference}`,
     bodyHtml: `
       <p>Hello ${escapeHtml(row.buyer_name)},</p>
-      <p><strong>${escapeHtml(row.business_name)}</strong> updated the payment status for order <strong>${escapeHtml(row.order_reference)}</strong> to:</p>
+      <p><strong>${escapeHtml(row.business_name)}</strong> ${
+        decision === 'confirm'
+          ? `confirmed receipt of your payment for order <strong>${escapeHtml(row.order_reference)}</strong> and accepted it for preparation.`
+          : `updated the payment status for order <strong>${escapeHtml(row.order_reference)}</strong> to:`
+      }</p>
       <p style="font-size:16px;font-weight:700;color:#0B1F3A;">${escapeHtml(mapped.status)}</p>
+      ${
+        decision === 'confirm'
+          ? `<div style="margin:14px 0;padding:12px 14px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;font-size:13px;">
+               <p style="margin:0;"><strong>Delivery Confirmation PIN:</strong> <span style="font-family:monospace;font-size:16px;font-weight:800;">${escapeHtml(
+                 deliveryPin
+               )}</span></p>
+               <p style="margin:6px 0 0 0;color:#475569;">Share this PIN only when you physically receive your order.</p>
+             </div>`
+          : ''
+      }
       ${sellerNotes ? `<p><strong>Seller Note:</strong> ${escapeHtml(sellerNotes)}</p>` : ''}
     `,
+    ctaLabel: 'View Order & Delivery PIN',
+    ctaUrl: `${getAppBaseUrl(req)}/buyer-dashboard/orders/${orderId}`,
   });
 
-  return res.json({ message: `Payment updated to ${mapped.status}.`, status: mapped.status });
+  return res.json({
+    message:
+      decision === 'confirm'
+        ? 'Payment confirmed and order accepted! Delivery PIN released to buyer.'
+        : `Payment updated to ${mapped.status}.`,
+    status: mapped.status,
+  });
 });
 
 sellerRouter.get('/refunds', (req: Request, res: Response) => {

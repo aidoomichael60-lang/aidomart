@@ -11,7 +11,7 @@ import {
   type EvaluatedCartItem,
 } from '../promoEngine.ts';
 import {
-  calculatePlatformSplit,
+  calculateCheckoutCharges,
   generateDeliveryPin,
   isPaystackConfigured,
   PLATFORM_FEE_PERCENT,
@@ -121,6 +121,8 @@ function formatOrderDetail(orderRow: Record<string, any>) {
     subtotalAmount: Number(orderRow.subtotal_amount),
     discountAmount: Number(orderRow.discount_amount),
     totalAmount: Number(orderRow.total_amount),
+    processingFeeAmount: 0,
+    totalPayableWithFee: Number(orderRow.total_amount),
     orderStatus: orderRow.order_status,
     trackingStage: orderRow.tracking_stage || 'Order Placed',
     trackingLocation: orderRow.tracking_location || '',
@@ -145,7 +147,9 @@ function formatOrderDetail(orderRow: Record<string, any>) {
           amountReported: paymentRow.amount_reported !== null ? Number(paymentRow.amount_reported) : null,
           amountConfirmed: paymentRow.amount_confirmed !== null ? Number(paymentRow.amount_confirmed) : null,
           paymentMethod: paymentRow.payment_method,
-          paymentGateway: paymentRow.payment_gateway || 'manual',
+          paymentGateway: paymentRow.payment_gateway || 'paystack',
+          gatewayVerified: Boolean(paymentRow.gateway_verified),
+          processingFeeAmount: Number(paymentRow.processing_fee_amount ?? 0),
           paystackReference: paymentRow.paystack_reference || null,
           paystackAuthorizationUrl: paymentRow.paystack_authorization_url || null,
           paystackChannel: paymentRow.paystack_channel || null,
@@ -231,6 +235,8 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
       sellerEmail: string;
       sellerBusinessName: string;
       totalAmount: number;
+      processingFeeAmount: number;
+      totalPayableWithFee: number;
       paystackReady: boolean;
       items: EvaluatedCartItem[];
     }> = [];
@@ -289,7 +295,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         }
 
         const deliveryPin = generateDeliveryPin();
-        const split = calculatePlatformSplit(totalAmount);
+        const charges = calculateCheckoutCharges(totalAmount);
         const sellerPayRow = db
           .prepare(`SELECT paystack_subaccount_code, agreement_accepted FROM seller_profiles WHERE user_id = ?`)
           .get(sellerId) as { paystack_subaccount_code?: string; agreement_accepted?: number } | undefined;
@@ -305,8 +311,8 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
               order_reference, checkout_batch_ref, buyer_id, buyer_name, buyer_email, buyer_phone,
               seller_id, fulfillment_method, delivery_address, delivery_notes,
               promo_code_used, discount_percent, subtotal_amount, discount_amount, total_amount,
-              order_status, delivery_pin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation', ?)`
+              processing_fee_amount, order_status, delivery_pin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation', ?)`
           )
           .run(
             orderReference,
@@ -324,6 +330,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
             subtotalAmount,
             discountAmount,
             totalAmount,
+            charges.processingFeeAmount,
             deliveryPin
           );
 
@@ -373,19 +380,20 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         const paymentRes = db
           .prepare(
             `INSERT INTO payments (
-              order_id, order_reference, buyer_id, seller_id, amount_due, status,
-              platform_fee_percent, platform_fee_amount, seller_payout_amount, paystack_subaccount_code
-            ) VALUES (?, ?, ?, ?, ?, 'Not Reported', ?, ?, ?, ?)`
+              order_id, order_reference, buyer_id, seller_id, payment_gateway, amount_due, processing_fee_amount,
+              status, platform_fee_percent, platform_fee_amount, seller_payout_amount, paystack_subaccount_code
+            ) VALUES (?, ?, ?, ?, 'paystack', ?, ?, 'Not Reported', ?, ?, ?, ?)`
           )
           .run(
             orderId,
             orderReference,
             buyer.id,
             sellerId,
-            totalAmount,
-            split.platformFeePercent,
-            split.platformFeeAmount,
-            split.sellerPayoutAmount,
+            charges.totalPayableWithFee,
+            charges.processingFeeAmount,
+            charges.platformFeePercent,
+            charges.platformFeeAmount,
+            charges.sellerPayoutAmount,
             sellerPayRow?.paystack_subaccount_code || null
           );
 
@@ -396,8 +404,8 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
           Number(paymentRes.lastInsertRowid),
           buyer.id,
           sellerPaystackReady
-            ? 'Ready for online payment or seller-listed direct transfer.'
-            : 'Awaiting direct manual payment from buyer.'
+            ? `Ready for online Mobile Money / Card payment (GHS ${totalAmount.toFixed(2)}).`
+            : 'Order created — awaiting seller payout linking for online checkout.'
         );
 
         db.prepare(
@@ -413,7 +421,7 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
         createNotification({
           userId: sellerId,
           title: `New Order ${orderReference}`,
-          message: `${buyer.fullName} placed a new order totaling GHS ${totalAmount.toFixed(2)}.`,
+          message: `${buyer.fullName} placed a new order totaling GHS ${totalAmount.toFixed(2)} (online payment pending).`,
           link: `/seller-dashboard?tab=orders&ref=${orderReference}`,
           type: 'new_order',
         });
@@ -425,6 +433,8 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
           sellerEmail: sellerItems[0].sellerEmail,
           sellerBusinessName: sellerItems[0].sellerBusinessName,
           totalAmount,
+          processingFeeAmount: charges.processingFeeAmount,
+          totalPayableWithFee: charges.totalPayableWithFee,
           paystackReady: sellerPaystackReady,
           items: sellerItems,
         });
@@ -458,12 +468,12 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
           <p><strong>Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
              <strong>Buyer:</strong> ${escapeHtml(buyer.fullName)} (${escapeHtml(buyerPhone)})<br/>
              <strong>Fulfilment:</strong> ${escapeHtml(fulfillmentMethod)} ${deliveryAddress ? `— ${escapeHtml(deliveryAddress)}` : ''}<br/>
-             <strong>Amount Payable:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
+             <strong>Items Subtotal:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
           <ul>${itemsRowsHtml}</ul>
-          <p>Please open your Seller Dashboard to confirm receipt of this order and monitor manual payment reporting.</p>
+          <p>Once the buyer completes online payment and clicks <em>Check Status</em>, open <strong>Payments &amp; Payouts</strong> in your Seller Dashboard to confirm receipt and accept the order.</p>
         `,
         ctaLabel: 'Review Order in Seller Dashboard',
-        ctaUrl: `${baseUrl}/seller-dashboard?tab=orders`,
+        ctaUrl: `${baseUrl}/seller-dashboard?tab=payments`,
       });
       emailResults.push({ target: `seller:${ord.orderReference}`, delivered: sellerMail.delivered, status: sellerMail.status });
 
@@ -471,19 +481,19 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
       const buyerMail = await sendTransactionalEmail({
         toEmail: buyer.email,
         toName: buyer.fullName,
-        subject: `AIDOOMART Order Confirmation — ${ord.orderReference}`,
+        subject: `AIDOOMART Order Created — ${ord.orderReference}`,
         eventType: 'buyer_order_confirmation',
         dedupKey: `buyer_order_${ord.orderReference}`,
-        headline: `Order Confirmed: ${ord.orderReference}`,
+        headline: `Order Created: ${ord.orderReference}`,
         bodyHtml: `
           <p>Hello ${escapeHtml(buyer.fullName)},</p>
           <p>Thank you for ordering from <strong>${escapeHtml(ord.sellerBusinessName)}</strong> on AIDOOMART.</p>
           <p><strong>Unique Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
-             <strong>Total Payable:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
+             <strong>Order Total:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
           <ul>${itemsRowsHtml}</ul>
-          <p>Please open your order page to view the seller's direct payment instructions and include <strong>${escapeHtml(ord.orderReference)}</strong> in your payment narration. Once paid, click <em>"I Have Made Payment"</em>.</p>
+          <p>Open your order page to complete payment via Mobile Money or Card. After entering your MoMo PIN, click <em>"I Have Made Payment — Check Status"</em> so your seller can confirm receipt.</p>
         `,
-        ctaLabel: 'View Payment Instructions & Order',
+        ctaLabel: 'Complete Online Payment',
         ctaUrl: `${baseUrl}/buyer-dashboard/orders/${ord.orderId}`,
       });
       emailResults.push({ target: `buyer:${ord.orderReference}`, delivered: buyerMail.delivered, status: buyerMail.status });
@@ -492,14 +502,16 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
     return res.status(201).json({
       message:
         createdOrdersInfo.length > 1
-          ? `Checkout complete. Created ${createdOrdersInfo.length} seller-specific orders so you can pay each seller directly.`
-          : 'Order created successfully. Follow the seller payment instructions below.',
+          ? `Created ${createdOrdersInfo.length} seller-specific orders. Complete online Mobile Money / Card payment for each order below.`
+          : 'Order created successfully. Complete your online Mobile Money / Card payment below.',
       checkoutBatchRef,
       orders: createdOrdersInfo.map((o) => ({
         orderId: o.orderId,
         orderReference: o.orderReference,
         sellerBusinessName: o.sellerBusinessName,
         totalAmount: o.totalAmount,
+        processingFeeAmount: o.processingFeeAmount,
+        totalPayableWithFee: o.totalPayableWithFee,
         paystackReady: o.paystackReady,
       })),
       emailResults,
@@ -620,90 +632,10 @@ buyerRouter.post(
   }
 );
 
-buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
-  const orderId = parsePositiveIntId(req.params.id);
-  if (!orderId) {
-    return res.status(400).json({ error: 'Invalid order ID.' });
-  }
-  const buyer = req.authUser!;
-
-  const order = db
-    .prepare(
-      `SELECT o.*, sp.momo_enabled, sp.bank_enabled, sp.business_name
-       FROM orders o
-       JOIN seller_profiles sp ON sp.user_id = o.seller_id
-       WHERE o.id = ? AND o.buyer_id = ?`
-    )
-    .get(orderId, buyer.id) as Record<string, any> | undefined;
-
-  if (!order) {
-    return res.status(404).json({ error: 'Order not found.' });
-  }
-  if (order.order_status === 'Cancelled') {
-    return res.status(400).json({ error: 'Cannot report payment on a cancelled order.' });
-  }
-
-  const paymentMethod = sanitizeText(req.body?.paymentMethod, 80);
-  const amountReported = Number(req.body?.amountReported);
-  const transactionReference = sanitizeText(req.body?.transactionReference, 120);
-  const reportedPaidAt = sanitizeText(req.body?.reportedPaidAt, 80) || new Date().toISOString();
-  const buyerNotes = sanitizeText(req.body?.buyerNotes, 500);
-
-  if (!paymentMethod) {
-    return res.status(400).json({ error: 'Please select the payment method you used.' });
-  }
-  if (paymentMethod.toLowerCase().includes('mobile') && !order.momo_enabled) {
-    return res.status(400).json({ error: 'This seller has not enabled Mobile Money payments.' });
-  }
-  if (paymentMethod.toLowerCase().includes('bank') && !order.bank_enabled) {
-    return res.status(400).json({ error: 'This seller has not enabled Bank Transfer payments.' });
-  }
-  if (!Number.isFinite(amountReported) || amountReported <= 0 || amountReported > 10_000_000) {
-    return res.status(400).json({ error: 'Please enter the exact valid amount you paid.' });
-  }
-
-  const payment = db.prepare(`SELECT id, status FROM payments WHERE order_id = ?`).get(orderId) as
-    | { id: number; status: string }
-    | undefined;
-
-  if (!payment) {
-    return res.status(404).json({ error: 'Payment record not found.' });
-  }
-  if (payment.status === 'Payment Confirmed') {
-    return res.status(400).json({ error: 'Payment has already been confirmed by the seller.' });
-  }
-
-  const newStatus = 'Payment Reported — Awaiting Seller Verification';
-  db.transaction(() => {
-    db.prepare(
-      `UPDATE payments
-       SET payment_method = ?, amount_reported = ?, transaction_reference = ?,
-           reported_paid_at = ?, buyer_notes = ?, status = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(paymentMethod, amountReported, transactionReference, reportedPaidAt, buyerNotes, newStatus, payment.id);
-
-    db.prepare(
-      `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
-       VALUES (?, 'Buyer Reported Payment', ?, ?, ?)`
-    ).run(
-      payment.id,
-      newStatus,
-      buyer.id,
-      `Reported GHS ${amountReported.toFixed(2)} via ${paymentMethod}${transactionReference ? ` (Ref: ${transactionReference})` : ''}.`
-    );
-
-    createNotification({
-      userId: order.seller_id,
-      title: `Payment Reported for ${order.order_reference}`,
-      message: `${buyer.fullName} reported payment of GHS ${amountReported.toFixed(2)}. Check your receiving account before confirming.`,
-      link: `/seller-dashboard?tab=payments`,
-      type: 'payment_reported',
-    });
-  })();
-
-  return res.json({
-    message: 'Payment report saved. Status set to Payment Reported — Awaiting Seller Verification.',
-    status: newStatus,
+buyerRouter.post('/buyer/orders/:id/report-payment', requireAuth, requireRole('buyer'), (_req: Request, res: Response) => {
+  return res.status(410).json({
+    error:
+      'Direct manual payment reporting has been removed. Please complete payment via Online Checkout (Mobile Money / Card) and click "I Have Made Payment — Check Status".',
   });
 });
 
@@ -916,7 +848,7 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
 
   if (payment.payment_gateway !== 'paystack' && !refundDetails) {
     return res.status(400).json({
-      error: 'Please provide your Mobile Money or Bank account details so the seller can return your manual payment.',
+      error: 'Please provide your Mobile Money or Bank account details so your refund can be returned.',
     });
   }
 

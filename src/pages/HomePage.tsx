@@ -153,7 +153,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
           );
         })}
 
-        {/* Manual Navigation Controls */}
+        {/* Carousel Navigation Controls */}
         <button
           type="button"
           onClick={prevSlide}
@@ -213,10 +213,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
         <div className="relative max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-10 min-w-0">
           <div className="max-w-3xl min-w-0">
             <h2 className="font-display text-base sm:text-2xl lg:text-3xl font-bold text-[#0B1F3A] [text-wrap:balance]">
-              Verified independent sellers, direct manual payments
+              Verified independent sellers, secure online payments
             </h2>
             <p className="mt-1 sm:mt-2 text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-              Discover authentic listings, pay sellers directly via Mobile Money or Bank Transfer, and track every order with confidence.
+              Discover authentic listings, pay safely online via MTN MoMo, Telecel Cash, AT Money, or Card, and track every order with confidence.
             </p>
           </div>
 
@@ -237,11 +237,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div className="flex items-center gap-2 md:block">
                 <Wallet className="w-4 h-4 sm:w-6 sm:h-6 text-[#F97316] shrink-0" />
                 <h3 className="font-display text-xs sm:text-base font-bold text-[#0B1F3A] md:mt-2">
-                  Direct Manual Payments
+                  Verified Online Payments
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-                Pay sellers directly via MoMo or Bank Transfer with your short order code.
+                Pay securely via MTN MoMo, Telecel Cash, AT Money, or Card with seller confirmation on every order.
               </p>
             </div>
 

@@ -103,6 +103,20 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   const [gaMeasurementIdInput, setGaMeasurementIdInput] = useState('');
   const [savingGaSetting, setSavingGaSetting] = useState(false);
 
+  // Prohibited & duplicate product guard state
+  const [prohibitedKeywordsInput, setProhibitedKeywordsInput] = useState('');
+  const [prohibitedAutoAction, setProhibitedAutoAction] = useState<'block' | 'flag'>('block');
+  const [autoRemoveDuplicates, setAutoRemoveDuplicates] = useState(true);
+  const [savingModerationSettings, setSavingModerationSettings] = useState(false);
+  const [scanningDuplicates, setScanningDuplicates] = useState(false);
+  const [duplicateScanSummary, setDuplicateScanSummary] = useState('');
+  const [productModFilter, setProductModFilter] = useState<
+    'all' | 'moderated' | 'prohibited' | 'duplicates'
+  >('all');
+  const [productReasonInputs, setProductReasonInputs] = useState<Record<number, string>>({});
+  const [busyProductId, setBusyProductId] = useState<number | null>(null);
+  const [confirmDeleteProductId, setConfirmDeleteProductId] = useState<number | null>(null);
+
   // Seller review state per profileId
   const [reviewForms, setReviewForms] = useState<
     Record<
@@ -154,6 +168,11 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       setOverview(boot.overview || null);
       if (boot.overview?.settings) {
         setGaMeasurementIdInput(boot.overview.settings.gaMeasurementId || '');
+        setProhibitedKeywordsInput(boot.overview.settings.prohibitedKeywordsText || '');
+        setProhibitedAutoAction(
+          boot.overview.settings.prohibitedAutoAction === 'flag' ? 'flag' : 'block'
+        );
+        setAutoRemoveDuplicates(boot.overview.settings.autoRemoveDuplicates !== false);
       }
       const sellerRows = boot.sellers || [];
       setSellers(sellerRows);
@@ -1485,53 +1504,448 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
             </div>
           </div>
 
-          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
-            <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-              Product Moderation ({productsList.length})
-            </h2>
-            {productsList.length === 0 ? (
-              <p className="text-sm text-slate-500">No products created by sellers yet.</p>
-            ) : (
-              <div className="divide-y divide-slate-100 text-xs">
-                {productsList.map((p) => (
-                  <div
-                    key={p.id}
-                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-bold text-[#0B1F3A] break-words">{p.title}</p>
-                      <p className="text-slate-500">
-                        {p.sellerBusinessName} · {p.categoryName} · GHS {Number(p.price).toFixed(2)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await apiRequest(`/api/admin/products/${p.id}/moderate`, {
-                            method: 'PATCH',
-                            body: p.moderatedReason
-                              ? { clearModeration: true }
-                              : { moderatedReason: 'Moderated by administrator' },
-                          });
-                          showSuccess('Product moderation updated.');
-                          await loadAdminData();
-                        } catch (err: any) {
-                          showError(err?.message || 'Could not moderate product.');
-                        }
-                      }}
-                      className={`self-start sm:self-auto min-h-[36px] px-3 py-1.5 rounded-lg font-semibold shrink-0 ${
-                        p.moderatedReason
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-red-50 text-red-700 border border-red-200'
-                      }`}
-                    >
-                      {p.moderatedReason ? 'Restore Listing' : 'Hide Listing'}
-                    </button>
-                  </div>
-                ))}
+          <div className="lg:col-span-7 space-y-5">
+            {/* Prohibited Items & Duplicate Guard Settings */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                    Prohibited Items &amp; Duplicate Guard
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Automatically block or flag restricted products and remove duplicate listings per seller.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={scanningDuplicates}
+                  onClick={async () => {
+                    setScanningDuplicates(true);
+                    setDuplicateScanSummary('');
+                    try {
+                      const res = await apiRequest<{
+                        message: string;
+                        duplicatesFound: number;
+                        removedCount: number;
+                      }>('/api/admin/products/scan-duplicates', {
+                        method: 'POST',
+                        body: { autoRemove: true },
+                      });
+                      setDuplicateScanSummary(res.message);
+                      showSuccess(res.message);
+                      await loadAdminData({ preserveBanner: true });
+                    } catch (err: any) {
+                      showError(err?.message || 'Could not scan for duplicate products.');
+                    } finally {
+                      setScanningDuplicates(false);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#16345C] disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${scanningDuplicates ? 'animate-spin' : ''}`} />
+                  <span>{scanningDuplicates ? 'Scanning...' : 'Scan & Auto-Remove Duplicates'}</span>
+                </button>
               </div>
-            )}
+
+              {duplicateScanSummary && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 font-medium">
+                  {duplicateScanSummary}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 bg-slate-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoRemoveDuplicates}
+                    onChange={(e) => setAutoRemoveDuplicates(e.target.checked)}
+                    className="mt-0.5 accent-[#F97316]"
+                  />
+                  <span>
+                    <span className="block font-semibold text-[#0B1F3A]">
+                      Auto-block duplicate uploads
+                    </span>
+                    <span className="text-slate-500">
+                      Prevent sellers from uploading duplicates of their active listings.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="p-3 rounded-lg border border-slate-200 bg-slate-50/70 space-y-1.5">
+                  <label className="block font-semibold text-[#0B1F3A]">
+                    When prohibited term is detected:
+                  </label>
+                  <select
+                    value={prohibitedAutoAction}
+                    onChange={(e) =>
+                      setProhibitedAutoAction(e.target.value === 'flag' ? 'flag' : 'block')
+                    }
+                    className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-800"
+                  >
+                    <option value="block">Block seller from saving listing</option>
+                    <option value="flag">Save hidden &amp; flag for Admin review</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-[#0B1F3A]">
+                  Prohibited Keywords (comma-separated)
+                </label>
+                <textarea
+                  rows={2}
+                  value={prohibitedKeywordsInput}
+                  onChange={(e) => setProhibitedKeywordsInput(e.target.value)}
+                  placeholder="firearm, ammunition, tramadol, counterfeit currency..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs text-slate-800"
+                />
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-500">
+                    Matches whole words in product title, description, and category.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingModerationSettings}
+                    onClick={async () => {
+                      setSavingModerationSettings(true);
+                      try {
+                        await apiRequest('/api/admin/settings', {
+                          method: 'PUT',
+                          body: {
+                            prohibitedKeywordsText: prohibitedKeywordsInput,
+                            prohibitedAutoAction,
+                            autoRemoveDuplicates,
+                          },
+                        });
+                        showSuccess('Prohibited items & duplicate guard rules saved.');
+                        await loadAdminData({ preserveBanner: true });
+                      } catch (err: any) {
+                        showError(err?.message || 'Could not save moderation rules.');
+                      } finally {
+                        setSavingModerationSettings(false);
+                      }
+                    }}
+                    className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+                  >
+                    {savingModerationSettings ? 'Saving...' : 'Save Guard Rules'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Product Moderation Queue */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+              {(() => {
+                const moderatedCount = productsList.filter(
+                  (p) =>
+                    p.moderatedReason ||
+                    (p.moderationStatus && p.moderationStatus !== 'Approved')
+                ).length;
+                const prohibitedCount = productsList.filter(
+                  (p) =>
+                    (p.liveProhibitedMatches && p.liveProhibitedMatches.length > 0) ||
+                    (p.prohibitedFlags && p.prohibitedFlags.length > 0) ||
+                    p.moderationStatus === 'Removed - Prohibited'
+                ).length;
+                const duplicateCount = productsList.filter(
+                  (p) =>
+                    Boolean(p.liveDuplicateOfId) ||
+                    Boolean(p.duplicateOfProductId) ||
+                    p.moderationStatus === 'Removed - Duplicate'
+                ).length;
+
+                const filteredProducts = productsList.filter((p) => {
+                  if (productModFilter === 'moderated') {
+                    return Boolean(
+                      p.moderatedReason ||
+                        (p.moderationStatus && p.moderationStatus !== 'Approved')
+                    );
+                  }
+                  if (productModFilter === 'prohibited') {
+                    return Boolean(
+                      (p.liveProhibitedMatches && p.liveProhibitedMatches.length > 0) ||
+                        (p.prohibitedFlags && p.prohibitedFlags.length > 0) ||
+                        p.moderationStatus === 'Removed - Prohibited'
+                    );
+                  }
+                  if (productModFilter === 'duplicates') {
+                    return Boolean(
+                      p.liveDuplicateOfId ||
+                        p.duplicateOfProductId ||
+                        p.moderationStatus === 'Removed - Duplicate'
+                    );
+                  }
+                  return true;
+                });
+
+                const getModBadgeClasses = (status: string) => {
+                  if (status === 'Approved')
+                    return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+                  if (status === 'Takedown Requested' || status === 'Flagged')
+                    return 'bg-amber-50 text-amber-800 border-amber-200';
+                  if (status === 'Removed - Prohibited' || status === 'Removed - Duplicate')
+                    return 'bg-red-50 text-red-700 border-red-200';
+                  return 'bg-slate-100 text-slate-700 border-slate-300';
+                };
+
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                        Product Moderation ({filteredProducts.length})
+                      </h2>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {(
+                          [
+                            ['all', `All (${productsList.length})`],
+                            ['moderated', `Moderated (${moderatedCount})`],
+                            ['prohibited', `Prohibited (${prohibitedCount})`],
+                            ['duplicates', `Duplicates (${duplicateCount})`],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setProductModFilter(key)}
+                            className={`px-2.5 py-1 rounded-md font-semibold border transition-colors ${
+                              productModFilter === key
+                                ? 'bg-[#0B1F3A] text-white border-[#0B1F3A]'
+                                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {filteredProducts.length === 0 ? (
+                      <p className="text-sm text-slate-500">
+                        No seller products match this filter.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-200 text-xs">
+                        {filteredProducts.map((p) => {
+                          const currentStatus =
+                            p.moderationStatus || (p.moderatedReason ? 'Hidden' : 'Approved');
+                          const reasonVal =
+                            productReasonInputs[p.id] ??
+                            p.moderatedReason ??
+                            '';
+                          const liveProhibited: string[] = p.liveProhibitedMatches || [];
+                          const storedProhibited: string[] = p.prohibitedFlags || [];
+                          const matchedTerms = Array.from(
+                            new Set([...liveProhibited, ...storedProhibited])
+                          );
+                          const isBusy = busyProductId === p.id;
+
+                          const runModerationAction = async (
+                            action: 'request_takedown' | 'mark_prohibited' | 'remove_duplicate' | 'restore'
+                          ) => {
+                            setBusyProductId(p.id);
+                            try {
+                              const payload: Record<string, unknown> = { action };
+                              if (action !== 'restore') {
+                                payload.moderatedReason = reasonVal.trim();
+                              } else {
+                                payload.clearModeration = true;
+                              }
+                              const res = await apiRequest<{ message: string }>(
+                                `/api/admin/products/${p.id}/moderate`,
+                                {
+                                  method: 'PATCH',
+                                  body: payload,
+                                }
+                              );
+                              showSuccess(res.message || 'Product moderation updated.');
+                              await loadAdminData({ preserveBanner: true });
+                            } catch (err: any) {
+                              showError(err?.message || 'Could not update product moderation.');
+                            } finally {
+                              setBusyProductId(null);
+                            }
+                          };
+
+                          return (
+                            <div key={p.id} className="py-4 space-y-2.5">
+                              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                                <div className="flex items-start gap-3 min-w-0">
+                                  {p.images?.[0] ? (
+                                    <SafeAssetImage
+                                      src={p.images[0]}
+                                      alt={p.title}
+                                      className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-12 h-12 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0 text-slate-400">
+                                      <Package className="w-5 h-5" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="font-bold text-[#0B1F3A] text-sm break-words">
+                                        {p.title}
+                                      </p>
+                                      <span
+                                        className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold border ${getModBadgeClasses(
+                                          currentStatus
+                                        )}`}
+                                      >
+                                        {currentStatus}
+                                      </span>
+                                    </div>
+                                    <p className="text-slate-500">
+                                      #{p.id} · {p.sellerBusinessName} · {p.categoryName} · GHS{' '}
+                                      {Number(p.price).toFixed(2)} · Stock: {p.stock} ·{' '}
+                                      {p.published ? 'Published' : 'Unpublished'}
+                                    </p>
+
+                                    {matchedTerms.length > 0 && (
+                                      <p className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1 inline-block mr-1.5">
+                                        Prohibited keyword match: {matchedTerms.join(', ')}
+                                      </p>
+                                    )}
+                                    {(p.liveDuplicateOfId || p.duplicateOfProductId) && (
+                                      <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1 inline-block">
+                                        Duplicate of #{p.liveDuplicateOfId || p.duplicateOfProductId}
+                                        {p.liveDuplicateOfTitle
+                                          ? ` ("${p.liveDuplicateOfTitle}")`
+                                          : ''}
+                                      </p>
+                                    )}
+                                    {p.moderatedReason && (
+                                      <p className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                                        <span className="font-semibold">Moderation Note:</span>{' '}
+                                        {p.moderatedReason}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                <select
+                                  value=""
+                                  onChange={(e) => {
+                                    if (!e.target.value) return;
+                                    setProductReasonInputs((prev) => ({
+                                      ...prev,
+                                      [p.id]: e.target.value,
+                                    }));
+                                  }}
+                                  className="sm:col-span-4 min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
+                                >
+                                  <option value="">Choose preset reason...</option>
+                                  <option value="Prohibited item — please take this listing down immediately.">
+                                    Prohibited item
+                                  </option>
+                                  <option value="Suspected counterfeit or unauthorized product.">
+                                    Counterfeit / Unauthorized
+                                  </option>
+                                  <option value="Duplicate listing of an existing product in your shop.">
+                                    Duplicate listing
+                                  </option>
+                                  <option value="Misleading title, images, or pricing — please remove or correct.">
+                                    Misleading details / pricing
+                                  </option>
+                                </select>
+                                <input
+                                  type="text"
+                                  value={reasonVal}
+                                  onChange={(e) =>
+                                    setProductReasonInputs((prev) => ({
+                                      ...prev,
+                                      [p.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Enter notice/reason for seller (required for takedown or prohibited)"
+                                  className="sm:col-span-8 min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs text-slate-800"
+                                />
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => runModerationAction('request_takedown')}
+                                  className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 font-semibold disabled:opacity-50"
+                                >
+                                  Ask Seller to Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => runModerationAction('mark_prohibited')}
+                                  className="min-h-[34px] px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-semibold disabled:opacity-50"
+                                >
+                                  Mark Prohibited &amp; Remove
+                                </button>
+                                {(p.moderatedReason || currentStatus !== 'Approved') && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => runModerationAction('restore')}
+                                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-semibold disabled:opacity-50"
+                                  >
+                                    Restore Listing
+                                  </button>
+                                )}
+                                {confirmDeleteProductId === p.id ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={async () => {
+                                        setBusyProductId(p.id);
+                                        try {
+                                          const res = await apiRequest<{ message: string }>(
+                                            `/api/admin/products/${p.id}`,
+                                            {
+                                              method: 'DELETE',
+                                              body: { reason: reasonVal.trim() },
+                                            }
+                                          );
+                                          setConfirmDeleteProductId(null);
+                                          showSuccess(res.message || 'Product removed.');
+                                          await loadAdminData({ preserveBanner: true });
+                                        } catch (err: any) {
+                                          showError(err?.message || 'Could not remove product.');
+                                        } finally {
+                                          setBusyProductId(null);
+                                        }
+                                      }}
+                                      className="min-h-[34px] px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold disabled:opacity-50"
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteProductId(null)}
+                                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-600 font-semibold"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmDeleteProductId(p.id)}
+                                    className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-300 hover:border-red-300 hover:text-red-700 text-slate-700 font-semibold disabled:opacity-50"
+                                  >
+                                    Delete Permanently
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
           </div>
         </div>
       )}
@@ -1608,7 +2022,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-              Order & Manual Payment Oversight
+              Order & Online Payment Oversight
             </h2>
             <div className="flex gap-2 w-full sm:w-auto">
               <div className="relative flex-1 sm:flex-initial">
@@ -1654,7 +2068,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                       <strong>{o.sellerBusinessName}</strong>
                     </p>
                     <p className="text-slate-600">
-                      Gateway: <strong className="uppercase">{o.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}</strong> · 10% Fee:{' '}
+                      Gateway: <strong className="uppercase">{o.paymentGateway === 'paystack' ? 'ONLINE' : 'LEGACY'}</strong> · 10% Fee:{' '}
                       <span className="font-mono tabular-nums">
                         GHS {Number(o.platformFeeAmount || 0).toFixed(2)}
                       </span>
@@ -1702,7 +2116,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                           GHS {Number(o.platformFeeAmount || 0).toFixed(2)}
                         </td>
                         <td className="px-3 py-2.5 uppercase font-semibold">
-                          {o.paymentGateway === 'paystack' ? 'ONLINE' : 'MANUAL'}
+                          {o.paymentGateway === 'paystack' ? 'ONLINE' : 'LEGACY'}
                         </td>
                         <td className="px-3 py-2.5">
                           {o.courierName || o.waybillNumber ? (

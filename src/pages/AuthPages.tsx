@@ -739,7 +739,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   <span>Buyer Account</span>
                 </div>
                 <p className="text-xs text-slate-600 mt-1">
-                  Browse products, visit seller storefronts, place orders, report manual payments, and leave verified reviews.
+                  Browse products, visit seller storefronts, place orders, pay securely online with MoMo or Card, and leave verified reviews.
                 </p>
               </button>
 

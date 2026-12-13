@@ -14,6 +14,13 @@ import {
   requireRole,
 } from '../middleware.ts';
 import { createRefund, isPaystackConfigured, PLATFORM_FEE_PERCENT } from '../paystack.ts';
+import {
+  computeCatalogModerationFlags,
+  getModerationSettings,
+  parseKeywordsList,
+  scanAndCleanDuplicates,
+  setPlatformSettingValue,
+} from '../productModeration.ts';
 
 export const adminRouter = Router();
 
@@ -72,6 +79,8 @@ function buildOverviewData() {
     .trim()
     .toUpperCase();
 
+  const modSettings = getModerationSettings();
+
   return {
     counts,
     emailLogs,
@@ -84,6 +93,9 @@ function buildOverviewData() {
       requireLoginEmailOtp,
       gaMeasurementId: storedGaId || envGaId || 'G-SDH8TNSES3',
       gaMeasurementSource: storedGaId ? 'admin' : envGaId ? 'env' : 'default',
+      prohibitedKeywordsText: modSettings.prohibitedKeywordsText,
+      prohibitedAutoAction: modSettings.prohibitedAutoAction,
+      autoRemoveDuplicates: modSettings.autoRemoveDuplicates,
     },
   };
 }
@@ -258,6 +270,71 @@ function buildRefundsData() {
   }));
 }
 
+function buildAdminProductsData() {
+  const rows = db
+    .prepare(
+      `SELECT p.id, p.seller_id AS sellerId, p.category_id AS categoryId, p.title, p.description,
+              p.price, p.stock, p.published, p.moderated_reason AS moderatedReason,
+              COALESCE(p.moderation_status, 'Approved') AS moderationStatus,
+              p.prohibited_flags_json AS prohibitedFlagsJson,
+              p.duplicate_of_product_id AS duplicateOfProductId,
+              p.moderation_updated_at AS moderationUpdatedAt,
+              p.images_json AS imagesJson,
+              p.created_at AS createdAt, c.name AS categoryName,
+              sp.business_name AS sellerBusinessName, u.email AS sellerEmail, u.full_name AS sellerName
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u ON u.id = p.seller_id
+       ORDER BY p.created_at DESC`
+    )
+    .all() as Array<Record<string, any>>;
+
+  const parsed = rows.map((p) => {
+    let images: string[] = [];
+    let prohibitedFlags: string[] = [];
+    try {
+      images = JSON.parse(p.imagesJson || '[]');
+    } catch {
+      images = [];
+    }
+    try {
+      prohibitedFlags = JSON.parse(p.prohibitedFlagsJson || '[]');
+    } catch {
+      prohibitedFlags = [];
+    }
+    return {
+      id: Number(p.id),
+      sellerId: Number(p.sellerId),
+      categoryId: Number(p.categoryId),
+      title: p.title,
+      description: p.description || '',
+      price: Number(p.price),
+      stock: Number(p.stock),
+      published: Boolean(p.published),
+      moderatedReason: p.moderatedReason || null,
+      moderationStatus: p.moderationStatus || (p.moderatedReason ? 'Hidden' : 'Approved'),
+      prohibitedFlags,
+      duplicateOfProductId: p.duplicateOfProductId ? Number(p.duplicateOfProductId) : null,
+      moderationUpdatedAt: p.moderationUpdatedAt || null,
+      images,
+      createdAt: p.createdAt,
+      categoryName: p.categoryName,
+      sellerBusinessName: p.sellerBusinessName,
+      sellerEmail: p.sellerEmail,
+      sellerName: p.sellerName,
+    };
+  });
+
+  const liveFlags = computeCatalogModerationFlags(parsed);
+  return parsed.map((p) => ({
+    ...p,
+    liveProhibitedMatches: liveFlags[p.id]?.liveProhibitedMatches || [],
+    liveDuplicateOfId: liveFlags[p.id]?.liveDuplicateOfId || null,
+    liveDuplicateOfTitle: liveFlags[p.id]?.liveDuplicateOfTitle || null,
+  }));
+}
+
 adminRouter.get('/bootstrap', (req: Request, res: Response) => {
   const ref = sanitizeText(req.query.ref, 60);
   const overview = buildOverviewData();
@@ -275,17 +352,7 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     .all()
     .map((u: any) => ({ ...u, emailVerified: Boolean(u.emailVerified) }));
 
-  const products = db
-    .prepare(
-      `SELECT p.id, p.title, p.price, p.stock, p.published, p.moderated_reason AS moderatedReason,
-              p.created_at AS createdAt, c.name AS categoryName, sp.business_name AS sellerBusinessName
-       FROM products p
-       JOIN categories c ON c.id = p.category_id
-       JOIN seller_profiles sp ON sp.user_id = p.seller_id
-       ORDER BY p.created_at DESC`
-    )
-    .all()
-    .map((p: any) => ({ ...p, published: Boolean(p.published) }));
+  const products = buildAdminProductsData();
 
   const categories = db.prepare(`SELECT * FROM categories ORDER BY id ASC`).all();
 
@@ -381,10 +448,21 @@ adminRouter.put('/settings', (req: Request, res: Response) => {
         error: 'Enter a valid GA4 Measurement ID formatted like G-XXXXXXXXXX, or leave blank to disable.',
       });
     }
-    db.prepare(
-      `INSERT INTO platform_settings (key, value, updated_at) VALUES ('ga_measurement_id', ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(rawGa);
+    setPlatformSettingValue('ga_measurement_id', rawGa);
+  }
+  if (Object.prototype.hasOwnProperty.call(req.body || {}, 'prohibitedKeywordsText')) {
+    const parsed = parseKeywordsList(String(req.body?.prohibitedKeywordsText || '').slice(0, 4000));
+    setPlatformSettingValue('prohibited_keywords', parsed.join(', '));
+  }
+  if (typeof req.body?.prohibitedAutoAction === 'string') {
+    const action = req.body.prohibitedAutoAction.trim().toLowerCase();
+    if (!['block', 'flag'].includes(action)) {
+      return res.status(400).json({ error: 'Prohibited item action must be either "block" or "flag".' });
+    }
+    setPlatformSettingValue('prohibited_auto_action', action);
+  }
+  if (typeof req.body?.autoRemoveDuplicates === 'boolean') {
+    setPlatformSettingValue('auto_remove_duplicates', req.body.autoRemoveDuplicates ? 'true' : 'false');
   }
 
   return res.json({ message: 'Platform settings updated.' });
@@ -589,38 +667,250 @@ adminRouter.patch('/users/:id/status', (req: Request, res: Response) => {
 });
 
 adminRouter.get('/products', (_req: Request, res: Response) => {
-  const products = db
-    .prepare(
-      `SELECT p.id, p.title, p.price, p.stock, p.published, p.moderated_reason AS moderatedReason,
-              p.created_at AS createdAt, c.name AS categoryName, sp.business_name AS sellerBusinessName
-       FROM products p
-       JOIN categories c ON c.id = p.category_id
-       JOIN seller_profiles sp ON sp.user_id = p.seller_id
-       ORDER BY p.created_at DESC`
-    )
-    .all()
-    .map((p: any) => ({ ...p, published: Boolean(p.published) }));
-  return res.json({ products });
+  return res.json({ products: buildAdminProductsData() });
 });
 
-adminRouter.patch('/products/:id/moderate', (req: Request, res: Response) => {
+adminRouter.post('/products/scan-duplicates', (req: Request, res: Response) => {
+  const autoRemove = req.body?.autoRemove !== false;
+  const result = scanAndCleanDuplicates({
+    autoRemove,
+    adminUserId: req.authUser!.id,
+    adminEmail: req.authUser!.email,
+  });
+  return res.json({
+    message:
+      result.duplicatesFound === 0
+        ? 'No duplicate seller listings were detected.'
+        : autoRemove
+          ? `Detected and removed ${result.removedCount} duplicate listing(s) while preserving original seller products.`
+          : `Detected ${result.duplicatesFound} duplicate listing(s).`,
+    ...result,
+  });
+});
+
+adminRouter.patch('/products/:id/moderate', async (req: Request, res: Response) => {
+  const admin = req.authUser!;
   const id = parsePositiveIntId(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
-  const moderatedReason = sanitizeText(req.body?.moderatedReason, 300);
-  const clearModeration = Boolean(req.body?.clearModeration);
 
-  if (clearModeration) {
-    const upd = db
-      .prepare(`UPDATE products SET moderated_reason = NULL, updated_at = datetime('now') WHERE id = ?`)
-      .run(id);
-    if (upd.changes === 0) return res.status(404).json({ error: 'Product not found.' });
-    return res.json({ message: 'Product moderation cleared.' });
+  const product = db
+    .prepare(
+      `SELECT p.id, p.title, p.seller_id, p.moderated_reason, p.moderation_status,
+              u.email AS seller_email, u.full_name AS seller_name, sp.business_name
+       FROM products p
+       JOIN users u ON u.id = p.seller_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       WHERE p.id = ?`
+    )
+    .get(id) as Record<string, any> | undefined;
+
+  if (!product) return res.status(404).json({ error: 'Product not found.' });
+
+  const clearModeration = Boolean(req.body?.clearModeration);
+  const rawAction = sanitizeText(req.body?.action, 40).toLowerCase();
+  const action = clearModeration ? 'restore' : rawAction || 'hide';
+  const moderatedReason = sanitizeText(req.body?.moderatedReason, 300);
+
+  if (!['restore', 'request_takedown', 'mark_prohibited', 'remove_duplicate', 'hide'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid moderation action.' });
   }
-  const upd = db
-    .prepare(`UPDATE products SET moderated_reason = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(moderatedReason || 'Removed by administrator moderation.', id);
-  if (upd.changes === 0) return res.status(404).json({ error: 'Product not found.' });
-  return res.json({ message: 'Product hidden from public marketplace.' });
+
+  const baseUrl = getAppBaseUrl(req);
+
+  if (action === 'restore') {
+    db.prepare(
+      `UPDATE products
+       SET moderated_reason = NULL,
+           moderation_status = 'Approved',
+           prohibited_flags_json = '[]',
+           duplicate_of_product_id = NULL,
+           moderation_action_by = ?,
+           moderation_updated_at = datetime('now'),
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(admin.id, id);
+
+    createNotification({
+      userId: Number(product.seller_id),
+      title: 'Product Listing Restored',
+      message: `Your product "${product.title}" has been restored by an AIDOOMART administrator.`,
+      link: '/seller-dashboard?tab=products',
+      type: 'product_moderation',
+    });
+
+    recordActivityLog({
+      actorUserId: admin.id,
+      actorEmail: admin.email,
+      actorRole: 'admin',
+      eventType: 'admin_product_restore',
+      summary: `Restored product "${product.title}" (#${id}) for ${product.business_name}`,
+      details: 'Moderation notice cleared.',
+    });
+
+    return res.json({ message: 'Product moderation cleared and listing restored.', moderationStatus: 'Approved' });
+  }
+
+  if ((action === 'request_takedown' || action === 'mark_prohibited') && moderatedReason.length < 4) {
+    return res.status(400).json({
+      error: 'Please enter a clear reason (at least 4 characters) to send to the seller.',
+    });
+  }
+
+  const nextStatus =
+    action === 'request_takedown'
+      ? 'Takedown Requested'
+      : action === 'mark_prohibited'
+        ? 'Removed - Prohibited'
+        : action === 'remove_duplicate'
+          ? 'Removed - Duplicate'
+          : 'Hidden';
+
+  const finalReason =
+    moderatedReason ||
+    (action === 'remove_duplicate'
+      ? 'Removed as a duplicate seller listing.'
+      : 'Removed by administrator moderation.');
+
+  const unpublish = action === 'mark_prohibited' || action === 'remove_duplicate';
+
+  db.prepare(
+    `UPDATE products
+     SET moderated_reason = ?,
+         moderation_status = ?,
+         published = CASE WHEN ? = 1 THEN 0 ELSE published END,
+         moderation_action_by = ?,
+         moderation_updated_at = datetime('now'),
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(finalReason, nextStatus, unpublish ? 1 : 0, admin.id, id);
+
+  const notifTitle =
+    action === 'request_takedown'
+      ? 'Takedown Requested for Your Product'
+      : action === 'mark_prohibited'
+        ? 'Product Removed — Prohibited Item'
+        : action === 'remove_duplicate'
+          ? 'Duplicate Product Listing Removed'
+          : 'Product Hidden by Administrator';
+
+  const notifBody =
+    action === 'request_takedown'
+      ? `Administrator asked you to take down "${product.title}". Reason: ${finalReason}. Your product is hidden from buyers until removed or resolved.`
+      : `"${product.title}" is now marked "${nextStatus}". Reason: ${finalReason}.`;
+
+  createNotification({
+    userId: Number(product.seller_id),
+    title: notifTitle,
+    message: notifBody,
+    link: '/seller-dashboard?tab=products',
+    type: 'product_moderation',
+  });
+
+  recordActivityLog({
+    actorUserId: admin.id,
+    actorEmail: admin.email,
+    actorRole: 'admin',
+    eventType: `admin_product_${action}`,
+    summary: `Set product "${product.title}" (#${id}) to ${nextStatus}`,
+    details: `${product.business_name} — ${finalReason}`,
+  });
+
+  const emailSubject =
+    action === 'request_takedown'
+      ? `AIDOOMART Action Required: Please Take Down "${product.title}"`
+      : `AIDOOMART Product Moderation Notice — "${product.title}"`;
+
+  const emailRes = await sendTransactionalEmail({
+    toEmail: product.seller_email,
+    toName: product.business_name || product.seller_name,
+    subject: emailSubject,
+    eventType: `product_${action}`,
+    headline: notifTitle,
+    bodyHtml: `
+      <p>Hello ${escapeHtml(product.seller_name || product.business_name)},</p>
+      <p>An AIDOOMART administrator has reviewed your listing <strong>${escapeHtml(product.title)}</strong> on <strong>${escapeHtml(product.business_name)}</strong>.</p>
+      <p><strong>Status:</strong> ${escapeHtml(nextStatus)}<br/>
+         <strong>Administrator Reason:</strong> ${escapeHtml(finalReason)}</p>
+      <p>${
+        action === 'request_takedown'
+          ? 'Please open your Seller Dashboard and delete or revise this listing immediately. It is hidden from buyers in the meantime.'
+          : 'This listing has been unpublished and hidden from AIDOOMART shoppers.'
+      }</p>
+    `,
+    ctaLabel: 'Open Your Product Listings',
+    ctaUrl: `${baseUrl}/seller-dashboard?tab=products`,
+  }).catch(() => ({ delivered: false, status: 'failed' as const }));
+
+  return res.json({
+    message:
+      action === 'request_takedown'
+        ? 'Takedown request sent to seller and listing hidden from buyers.'
+        : `Product marked as ${nextStatus} and hidden from shoppers.`,
+    moderationStatus: nextStatus,
+    moderatedReason: finalReason,
+    emailDelivered: emailRes.delivered,
+  });
+});
+
+adminRouter.delete('/products/:id', (req: Request, res: Response) => {
+  const admin = req.authUser!;
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
+
+  const product = db
+    .prepare(
+      `SELECT p.id, p.title, p.seller_id, sp.business_name
+       FROM products p
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       WHERE p.id = ?`
+    )
+    .get(id) as Record<string, any> | undefined;
+
+  if (!product) return res.status(404).json({ error: 'Product not found.' });
+
+  const hasOrders = db.prepare(`SELECT id FROM order_items WHERE product_id = ? LIMIT 1`).get(id);
+  const reason =
+    sanitizeText(req.body?.reason, 300) ||
+    'Removed permanently from AIDOOMART marketplace by administrator.';
+
+  if (hasOrders) {
+    db.prepare(
+      `UPDATE products
+       SET published = 0,
+           moderation_status = 'Removed - Prohibited',
+           moderated_reason = ?,
+           moderation_action_by = ?,
+           moderation_updated_at = datetime('now'),
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, admin.id, id);
+  } else {
+    db.prepare(`DELETE FROM products WHERE id = ?`).run(id);
+  }
+
+  createNotification({
+    userId: Number(product.seller_id),
+    title: 'Product Listing Removed by Administrator',
+    message: `Your listing "${product.title}" was removed by an administrator. Reason: ${reason}`,
+    link: '/seller-dashboard?tab=products',
+    type: 'product_moderation',
+  });
+
+  recordActivityLog({
+    actorUserId: admin.id,
+    actorEmail: admin.email,
+    actorRole: 'admin',
+    eventType: 'admin_product_delete',
+    summary: `Removed product "${product.title}" (#${id}) for ${product.business_name}`,
+    details: hasOrders ? `Archived (has order history): ${reason}` : `Deleted permanently: ${reason}`,
+  });
+
+  return res.json({
+    message: hasOrders
+      ? 'Product had order history, so it was unpublished and permanently locked from public view.'
+      : 'Product deleted permanently.',
+    archivedInsteadOfDeleted: Boolean(hasOrders),
+  });
 });
 
 adminRouter.get('/categories', (_req: Request, res: Response) => {

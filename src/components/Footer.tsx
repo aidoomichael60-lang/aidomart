@@ -16,7 +16,7 @@ export function Footer({ onNavigate }: FooterProps) {
             AIDOO<span className="text-[#F97316]">MART</span>
           </span>
           <p className="text-sm text-slate-300 mt-3 leading-relaxed max-w-sm">
-            A multi-vendor marketplace connecting buyers directly with verified independent sellers through transparent storefronts and manual payment verification.
+            A multi-vendor marketplace connecting buyers directly with verified independent sellers through transparent storefronts and verified online Mobile Money & Card checkout.
           </p>
         </div>
 
@@ -98,7 +98,7 @@ export function Footer({ onNavigate }: FooterProps) {
       <div className="border-t border-white/10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-400">
           <p>© {new Date().getFullYear()} AIDOOMART Marketplace. All rights reserved.</p>
-          <p>Independent sellers · Direct manual payment verification</p>
+          <p>Independent sellers · Verified online MoMo & Card payments</p>
         </div>
       </div>
     </footer>

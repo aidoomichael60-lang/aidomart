@@ -15,3 +15,6 @@ uploads/
 
 # Local Netlify folder
 .netlify
+
+.aistudio/
+public/assets/aistudio/

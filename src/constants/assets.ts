@@ -22,8 +22,8 @@ export const AIDOMART_ASSETS = {
       },
       {
         src: '/static/image/homepage/carousel/slide-03.jpg',
-        title: 'Transparent Direct Payments',
-        subtitle: 'Pay sellers directly via their verified Mobile Money or bank transfer details with unique order references.',
+        title: 'Verified Online Payments',
+        subtitle: 'Pay securely via MTN MoMo, Telecel Cash, AT Money, or Card with unique order references and seller confirmation.',
         ctaLabel: 'How AIDOOMART Works',
         ctaTarget: '/#how-it-works',
       },
