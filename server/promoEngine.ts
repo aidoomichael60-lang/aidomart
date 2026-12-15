@@ -98,10 +98,10 @@ export function evaluateCartPromotions(params: {
   const evaluatedItems: EvaluatedCartItem[] = [];
   for (const entry of rawItems) {
     const productId = Number(entry?.productId);
-    const quantity = Math.floor(Number(entry?.quantity));
+    const quantity = Number(entry?.quantity);
     const selectedVariation = sanitizeText(entry?.selectedVariation, 160);
 
-    if (!Number.isFinite(productId) || !Number.isFinite(quantity) || quantity <= 0) {
+    if (!Number.isInteger(productId) || productId <= 0 || !Number.isInteger(quantity) || quantity <= 0 || quantity > 999) {
       throw new Error('Invalid product quantity in cart.');
     }
 
@@ -336,4 +336,118 @@ export function evaluateCartPromotions(params: {
     totalDiscountAmount,
     finalTotalAmount,
   };
+}
+
+export function hasActivePromotionsForCart(productIds: number[], buyerId: number | null = null): boolean {
+  const uniqueIds = Array.from(
+    new Set(productIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  ).slice(0, 100);
+
+  if (uniqueIds.length === 0) {
+    return false;
+  }
+
+  const placeholders = uniqueIds.map(() => '?').join(',');
+  const cartProducts = db
+    .prepare(
+      `SELECT p.id, p.seller_id
+       FROM products p
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u ON u.id = p.seller_id
+       WHERE p.id IN (${placeholders})
+         AND p.published = 1
+         AND p.moderated_reason IS NULL
+         AND sp.application_status = 'Approved'
+         AND u.account_status = 'Active'`
+    )
+    .all(...uniqueIds) as Array<{ id: number; seller_id: number }>;
+
+  if (cartProducts.length === 0) {
+    return false;
+  }
+
+  const sellerProductMap = new Map<number, Set<number>>();
+  for (const row of cartProducts) {
+    const sid = Number(row.seller_id);
+    const set = sellerProductMap.get(sid) || new Set<number>();
+    set.add(Number(row.id));
+    sellerProductMap.set(sid, set);
+  }
+
+  const sellerIds = Array.from(sellerProductMap.keys());
+  const sellerPlaceholders = sellerIds.map(() => '?').join(',');
+  const promos = db
+    .prepare(
+      `SELECT pc.id, pc.starts_at, pc.expires_at, pc.manually_ended,
+              pc.applies_to, pc.first_time_only,
+              COALESCE(pc.seller_id, pc.created_by_user_id) AS promo_seller_id
+       FROM promo_codes pc
+       WHERE COALESCE(pc.seller_id, pc.created_by_user_id) IN (${sellerPlaceholders})
+         AND pc.manually_ended = 0`
+    )
+    .all(...sellerIds) as Array<{
+    id: number;
+    starts_at: string;
+    expires_at: string;
+    manually_ended: number;
+    applies_to: string;
+    first_time_only: number;
+    promo_seller_id: number;
+  }>;
+
+  if (promos.length === 0) {
+    return false;
+  }
+
+  const targetedProductStmt = db.prepare(
+    `SELECT product_id FROM promo_code_products WHERE promo_code_id = ?`
+  );
+  const priorRedemptionStmt = db.prepare(
+    `SELECT pr.id
+     FROM promo_redemptions pr
+     JOIN orders o ON o.id = pr.order_id
+     WHERE pr.promo_code_id = ? AND pr.buyer_id = ? AND o.order_status != 'Cancelled'
+     LIMIT 1`
+  );
+  const priorSellerOrderStmt = db.prepare(
+    `SELECT id FROM orders
+     WHERE buyer_id = ? AND seller_id = ? AND order_status != 'Cancelled'
+     LIMIT 1`
+  );
+
+  for (const promo of promos) {
+    if (
+      computePromotionStatus({
+        starts_at: promo.starts_at,
+        expires_at: promo.expires_at,
+        manually_ended: promo.manually_ended,
+      }) !== 'Active'
+    ) {
+      continue;
+    }
+
+    const promoSellerId = Number(promo.promo_seller_id);
+    const cartSellerProducts = sellerProductMap.get(promoSellerId);
+    if (!cartSellerProducts || cartSellerProducts.size === 0) {
+      continue;
+    }
+
+    if (promo.applies_to === 'selected') {
+      const targetRows = targetedProductStmt.all(promo.id) as Array<{ product_id: number }>;
+      const hasMatchingProduct = targetRows.some((tr) => cartSellerProducts.has(Number(tr.product_id)));
+      if (!hasMatchingProduct) {
+        continue;
+      }
+    }
+
+    if (promo.first_time_only && buyerId) {
+      if (priorRedemptionStmt.get(promo.id, buyerId) || priorSellerOrderStmt.get(buyerId, promoSellerId)) {
+        continue;
+      }
+    }
+
+    return true;
+  }
+
+  return false;
 }

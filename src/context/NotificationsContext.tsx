@@ -18,6 +18,8 @@ interface NotificationsContextValue {
   refreshNotifications: () => Promise<void>;
   markAsRead: (id: number) => Promise<void>;
   markAllAsRead: () => Promise<void>;
+  deleteNotification: (id: number) => Promise<void>;
+  clearAllNotifications: () => Promise<void>;
   testNotificationSound: () => Promise<{ ok: boolean; message: string }>;
 }
 
@@ -328,6 +330,32 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     }
   };
 
+  const deleteNotification = async (id: number) => {
+    dismissPopup(id);
+    const res = await apiRequest<{
+      unreadCount?: number;
+      readCount?: number;
+      totalCount?: number;
+    }>(`/api/notifications/${id}`, { method: 'DELETE' });
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+    if (typeof res.unreadCount === 'number' && typeof res.readCount === 'number') {
+      setCounts({
+        unreadCount: res.unreadCount,
+        readCount: res.readCount,
+        totalCount: res.totalCount ?? res.unreadCount + res.readCount,
+      });
+    } else {
+      await refreshNotifications();
+    }
+  };
+
+  const clearAllNotifications = async () => {
+    setPopupNotifications([]);
+    await apiRequest('/api/notifications', { method: 'DELETE' });
+    setNotifications([]);
+    setCounts({ unreadCount: 0, readCount: 0, totalCount: 0 });
+  };
+
   const testNotificationSound = async () => {
     const res = await playSoundOnce();
     if (res.ok) {
@@ -356,6 +384,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         refreshNotifications,
         markAsRead,
         markAllAsRead,
+        deleteNotification,
+        clearAllNotifications,
         testNotificationSound,
       }}
     >

@@ -37,15 +37,6 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   const [error, setError] = useState('');
   const [copiedRef, setCopiedRef] = useState(false);
 
-  // Gateway config & online payment status
-  const [gatewayConfig, setGatewayConfig] = useState<{
-    isTestMode: boolean;
-    testMomoNumber: string | null;
-  }>({
-    isTestMode: false,
-    testMomoNumber: null,
-  });
-
   // Buyer Cancel, Delivery Confirm & Staged Refund forms
   const [showCancelForm, setShowCancelForm] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
@@ -63,22 +54,9 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   const [paystackVerifyMsg, setPaystackVerifyMsg] = useState('');
   const [paystackPendingMsg, setPaystackPendingMsg] = useState('');
   const [paystackVerifyErr, setPaystackVerifyErr] = useState('');
+  const [checkoutRedirectUrl, setCheckoutRedirectUrl] = useState('');
   const [orderActionMsg, setOrderActionMsg] = useState('');
   const [orderActionErr, setOrderActionErr] = useState('');
-
-  useEffect(() => {
-    apiRequest<{
-      isTestMode?: boolean;
-      testMomoNumber?: string | null;
-    }>('/api/payments/paystack/config')
-      .then((cfg) => {
-        setGatewayConfig({
-          isTestMode: Boolean(cfg.isTestMode),
-          testMomoNumber: cfg.testMomoNumber || null,
-        });
-      })
-      .catch(() => {});
-  }, []);
 
   const loadOrder = useCallback(async (silent = false) => {
     if (!Number.isFinite(orderId) || orderId <= 0) {
@@ -322,7 +300,23 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
         method: 'POST',
         body: { orderId: order.id },
       });
-      window.location.href = res.authorizationUrl;
+      setCheckoutRedirectUrl(res.authorizationUrl);
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+      if (inIframe) {
+        try {
+          window.top?.location.assign(res.authorizationUrl);
+        } catch {
+          setPayingPaystack(false);
+        }
+      } else {
+        window.location.assign(res.authorizationUrl);
+      }
     } catch (err: any) {
       setPaystackVerifyErr(err?.message || 'Unable to launch online payment.');
       setPayingPaystack(false);
@@ -930,20 +924,6 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                 <strong>{order.sellerBusinessName}</strong> can confirm receipt.
               </p>
 
-              {gatewayConfig.isTestMode && (
-                <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-950 space-y-1">
-                  <p className="font-bold">Test Mode Ghana MoMo Number</p>
-                  <p>
-                    Real phone numbers cannot be charged in Test Mode. Enter{' '}
-                    <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
-                      {gatewayConfig.testMomoNumber || '0551234987'}
-                    </strong>{' '}
-                    in the Paystack Mobile Money prompt (or choose Test Card), approve the test prompt, then click{' '}
-                    <strong>I Have Made Payment — Check Status</strong>.
-                  </p>
-                </div>
-              )}
-
               {order.orderStatus !== 'Cancelled' && (
                 <>
                   {order.sellerPaystackEnabled ? (
@@ -961,6 +941,20 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                             : `Pay Online Now — GHS ${orderTotal.toFixed(2)}`}
                         </span>
                       </button>
+
+                      {checkoutRedirectUrl && (
+                        <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                          <span>Checkout ready. If not redirected automatically:</span>
+                          <a
+                            href={checkoutRedirectUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-bold underline text-emerald-800 hover:text-emerald-950"
+                          >
+                            Open Secure Payment Page &rarr;
+                          </a>
+                        </div>
+                      )}
 
                       <button
                         type="button"
@@ -1075,7 +1069,9 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                       {order.refundRequest.events.map((ev) => (
                         <div key={ev.id} className="flex items-start justify-between gap-2 text-[11px]">
                           <div className="min-w-0">
-                            <span className="font-semibold text-[#0B1F3A]">{ev.stage}</span>
+                            <span className="font-semibold text-[#0B1F3A]">
+                              {ev.stage === 'Processing Paystack Refund' ? 'Processing Online Refund' : ev.stage}
+                            </span>
                             {ev.note ? <span className="text-slate-600"> — {ev.note}</span> : null}
                           </div>
                           <span className="text-slate-400 shrink-0 tabular-nums">

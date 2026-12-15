@@ -213,8 +213,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [acceptingAgreement, setAcceptingAgreement] = useState(false);
   const [providers, setProviders] = useState<PaystackProvider[]>([]);
   const [providersUnavailable, setProvidersUnavailable] = useState(false);
-  const [gatewayTestMode, setGatewayTestMode] = useState(false);
-  const [gatewayTestMomoNumber, setGatewayTestMomoNumber] = useState<string | null>(null);
   const [settlementType, setSettlementType] = useState<'mobile_money' | 'bank'>('mobile_money');
   const [settlementBankCode, setSettlementBankCode] = useState('');
   const [settlementAccountNumber, setSettlementAccountNumber] = useState('');
@@ -278,20 +276,14 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         apiRequest<{ refunds: RefundRequest[] }>('/api/seller/refunds').catch(() => ({ refunds: [] })),
         apiRequest<{
           providers: PaystackProvider[];
-          isTestMode?: boolean;
-          testMomoNumber?: string | null;
         }>('/api/payments/paystack/providers')
           .then((r) => ({
             unavailable: false,
             providers: r.providers || [],
-            isTestMode: Boolean(r.isTestMode),
-            testMomoNumber: r.testMomoNumber || null,
           }))
           .catch(() => ({
             unavailable: true,
             providers: [] as PaystackProvider[],
-            isTestMode: false,
-            testMomoNumber: null as string | null,
           })),
       ]);
 
@@ -311,8 +303,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       setRefunds(refsRes.refunds || []);
       setProvidersUnavailable(provRes.unavailable);
       setProviders(provRes.providers);
-      setGatewayTestMode(provRes.isTestMode);
-      setGatewayTestMomoNumber(provRes.testMomoNumber);
       const convList = msgs.conversations || [];
       setConversations(convList);
       if (convList.length > 0 && !selectedBuyerId) {
@@ -2729,7 +2719,9 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         {rf.events.map((ev) => (
                           <div key={ev.id} className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-600">
                             <span>
-                              <strong className="text-[#0B1F3A]">{ev.stage}</strong>
+                              <strong className="text-[#0B1F3A]">
+                                {ev.stage === 'Processing Paystack Refund' ? 'Processing Online Refund' : ev.stage}
+                              </strong>
                               {ev.note ? ` — ${ev.note}` : ''}
                             </span>
                             <span className="text-slate-400 tabular-nums">
@@ -2975,7 +2967,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                   <span>Automated Split Payout Account (90% Seller / 10% Platform)</span>
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts. AIDOOMART applies a flat 10% platform commission (which includes Paystack processing fees), so your 90% share settles intact.
+                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts. AIDOOMART applies a flat 10% platform commission (which includes online gateway processing fees), so your 90% share settles intact.
                 </p>
               </div>
               {profile?.paystackSubaccountCode ? (
@@ -2988,19 +2980,6 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                 </span>
               )}
             </div>
-
-            {gatewayTestMode && (
-              <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-950 space-y-1">
-                <p className="font-bold">Paystack Test Mode Enabled</p>
-                <p>
-                  You can enter your Mobile Money network and number directly and click{' '}
-                  <strong>Link Automated Payout Account</strong>. If Paystack's 3/day live bank resolve limit is reached, AIDOOMART automatically links a Test Mode payout account (Test Bank <span className="font-mono font-semibold">001</span>) while saving your MoMo number. When testing checkout as a buyer, use Ghana MoMo test number{' '}
-                  <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
-                    {gatewayTestMomoNumber || '0551234987'}
-                  </strong>.
-                </p>
-              </div>
-            )}
 
             {profile?.paystackSubaccountCode && (
               <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs space-y-1 text-emerald-950">
@@ -3155,7 +3134,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                 Customer Online Payments &amp; Final Confirmation ({orders.length})
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                AIDOOMART charges a flat 10% platform commission (which includes Paystack processing fees), so your 90% seller share settles cleanly. Once a payment shows <strong>Gateway Verified</strong>, click <strong>Confirm Payment &amp; Accept Order</strong> to release the buyer's Delivery PIN.
+                AIDOOMART charges a flat 10% platform commission (which includes online gateway processing fees), so your 90% seller share settles cleanly. Once a payment shows <strong>Gateway Verified</strong>, click <strong>Confirm Payment &amp; Accept Order</strong> to release the buyer's Delivery PIN.
               </p>
             </div>
             {orders.length === 0 ? (

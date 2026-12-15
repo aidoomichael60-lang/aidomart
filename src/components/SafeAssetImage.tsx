@@ -11,6 +11,15 @@ interface SafeAssetImageProps {
   compact?: boolean;
 }
 
+function isSafeImageSrc(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,/i.test(trimmed)) return true;
+  return false;
+}
+
 export function SafeAssetImage({
   src,
   alt,
@@ -22,6 +31,7 @@ export function SafeAssetImage({
 }: SafeAssetImageProps) {
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const safeSrc = isSafeImageSrc(src || '') ? src : '';
 
   useEffect(() => {
     setFailed(false);
@@ -29,7 +39,7 @@ export function SafeAssetImage({
   }, [src]);
 
   const handleImgError = () => {
-    if (src && src.startsWith('/uploads/') && retryCount < 2) {
+    if (safeSrc && safeSrc.startsWith('/uploads/') && retryCount < 2) {
       const delayMs = retryCount === 0 ? 700 : 1800;
       window.setTimeout(() => {
         setRetryCount((c) => c + 1);
@@ -39,7 +49,7 @@ export function SafeAssetImage({
     setFailed(true);
   };
 
-  if (failed || !src) {
+  if (failed || !safeSrc) {
     if (compact) {
       return (
         <div

@@ -82,13 +82,8 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
   const [error, setError] = useState('');
   const [payingOrderId, setPayingOrderId] = useState<number | null>(null);
   const [paystackError, setPaystackError] = useState('');
-  const [gatewayConfig, setGatewayConfig] = useState<{
-    isTestMode: boolean;
-    testMomoNumber: string | null;
-  }>({
-    isTestMode: false,
-    testMomoNumber: null,
-  });
+  const [checkoutUrlsByOrder, setCheckoutUrlsByOrder] = useState<Record<number, string>>({});
+  const [hasAvailablePromo, setHasAvailablePromo] = useState(false);
   const [createdOrders, setCreatedOrders] = useState<
     Array<{
       orderId: number;
@@ -99,19 +94,34 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
     }>
   >([]);
 
+  const cartProductIdsKey = useMemo(
+    () => Array.from(new Set(items.map((it) => it.product.id))).sort((a, b) => a - b).join(','),
+    [items]
+  );
+
   useEffect(() => {
-    apiRequest<{
-      isTestMode?: boolean;
-      testMomoNumber?: string | null;
-    }>('/api/payments/paystack/config')
-      .then((cfg) => {
-        setGatewayConfig({
-          isTestMode: Boolean(cfg.isTestMode),
-          testMomoNumber: cfg.testMomoNumber || null,
-        });
+    if (!cartProductIdsKey) {
+      setHasAvailablePromo(false);
+      return;
+    }
+    let active = true;
+    const productIds = cartProductIdsKey.split(',').map((id) => Number(id)).filter((n) => n > 0);
+    apiRequest<{ hasAvailablePromo: boolean }>('/api/marketplace/promo/availability', {
+      method: 'POST',
+      body: { productIds },
+    })
+      .then((res) => {
+        if (active) {
+          setHasAvailablePromo(Boolean(res.hasAvailablePromo));
+        }
       })
-      .catch(() => {});
-  }, []);
+      .catch(() => {
+        if (active) setHasAvailablePromo(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [cartProductIdsKey, user?.id]);
 
   const sellerGroups = useMemo(() => {
     const map = new Map<number, { sellerName: string; items: typeof items; total: number }>();
@@ -308,7 +318,23 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
         method: 'POST',
         body: { orderId },
       });
-      window.location.href = res.authorizationUrl;
+      setCheckoutUrlsByOrder((prev) => ({ ...prev, [orderId]: res.authorizationUrl }));
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+      if (inIframe) {
+        try {
+          window.top?.location.assign(res.authorizationUrl);
+        } catch {
+          setPayingOrderId(null);
+        }
+      } else {
+        window.location.assign(res.authorizationUrl);
+      }
     } catch (err: any) {
       setPaystackError(err?.message || 'Unable to start online checkout.');
       setPayingOrderId(null);
@@ -317,7 +343,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
   if (createdOrders.length > 0) {
     return (
-      <div className="max-w-2xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
+      <div className="max-w-3xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
         <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8 space-y-6">
           <div className="flex items-start gap-3">
             <CheckCircle2 className="w-8 h-8 text-emerald-600 shrink-0 mt-0.5" />
@@ -332,78 +358,86 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
             </div>
           </div>
 
-          {gatewayConfig.isTestMode && (
-            <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-950 space-y-1">
-              <p className="font-bold">Test Mode Ghana Mobile Money Guide</p>
-              <p>
-                Paystack Test Mode does not charge real MoMo wallets. At the Mobile Money prompt, use Ghana test number{' '}
-                <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">
-                  {gatewayConfig.testMomoNumber || '0551234987'}
-                </strong>{' '}
-                (any Ghana network) or test card, approve the prompt, then click{' '}
-                <strong>I Have Made Payment — Check Status</strong> on Order Details.
-              </p>
-            </div>
-          )}
-
           {paystackError && (
             <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
               {paystackError}
             </div>
           )}
 
-          <div className="space-y-3">
-            {createdOrders.map((ord) => (
-              <div
-                key={ord.orderId}
-                className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs text-slate-500 break-words">Seller: {ord.sellerBusinessName}</p>
-                  <p className="font-mono text-base font-bold text-[#0B1F3A] mt-0.5 break-all">
-                    Code: {ord.orderReference}
-                  </p>
-                  <p className="text-sm font-mono font-semibold text-[#F97316] tabular-nums">
-                    Total: GHS {Number(ord.totalAmount).toFixed(2)}
-                  </p>
-                </div>
-                <div className="flex flex-wrap gap-2 shrink-0">
-                  {ord.paystackReady ? (
+          <div className="space-y-4">
+            {createdOrders.map((ord) => {
+              const directUrl = checkoutUrlsByOrder[ord.orderId];
+              return (
+                <div
+                  key={ord.orderId}
+                  className="p-4 sm:p-5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-3.5"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-medium text-slate-600 break-words">
+                        Seller: <span className="font-semibold text-[#0B1F3A]">{ord.sellerBusinessName}</span>
+                      </p>
+                      <p className="font-mono text-base font-bold text-[#0B1F3A] break-all">
+                        Code: {ord.orderReference}
+                      </p>
+                    </div>
+                    <p className="text-base font-mono font-bold text-[#F97316] tabular-nums sm:text-right shrink-0">
+                      Total: GHS {Number(ord.totalAmount).toFixed(2)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 pt-2 border-t border-slate-200">
+                    {ord.paystackReady ? (
+                      <button
+                        type="button"
+                        disabled={payingOrderId === ord.orderId}
+                        onClick={() => handlePayWithPaystack(ord.orderId)}
+                        className="inline-flex items-center justify-center gap-1.5 w-full sm:w-auto min-h-[42px] px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" />
+                        <span>
+                          {payingOrderId === ord.orderId
+                            ? 'Connecting Checkout...'
+                            : 'Pay Online Now (MoMo / Card)'}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center justify-center w-full sm:w-auto min-h-[42px] px-3 py-2 rounded-lg bg-amber-100 text-amber-900 text-[11px] font-semibold">
+                        Seller Payout Linking Pending
+                      </span>
+                    )}
                     <button
                       type="button"
-                      disabled={payingOrderId === ord.orderId}
-                      onClick={() => handlePayWithPaystack(ord.orderId)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+                      onClick={() => onNavigate(`/buyer-dashboard/orders/${ord.orderId}`)}
+                      className="inline-flex items-center justify-center w-full sm:w-auto min-h-[42px] px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold whitespace-nowrap"
                     >
-                      <CreditCard className="w-3.5 h-3.5" />
-                      <span>
-                        {payingOrderId === ord.orderId
-                          ? 'Connecting Checkout...'
-                          : 'Pay Online Now (MoMo / Card)'}
-                      </span>
+                      Order Details &amp; Check Status
                     </button>
-                  ) : (
-                    <span className="px-3 py-2 rounded-lg bg-amber-100 text-amber-900 text-[11px] font-semibold">
-                      Seller Payout Linking Pending
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(`/track-order?code=${encodeURIComponent(ord.orderReference)}`)}
+                      className="inline-flex items-center justify-center w-full sm:w-auto min-h-[42px] px-4 py-2.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-semibold whitespace-nowrap"
+                    >
+                      Track Order
+                    </button>
+                  </div>
+
+                  {directUrl && (
+                    <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                      <span>Payment session ready. If not redirected automatically:</span>
+                      <a
+                        href={directUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold underline text-emerald-800 hover:text-emerald-950"
+                      >
+                        Open Secure Payment Page &rarr;
+                      </a>
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => onNavigate(`/buyer-dashboard/orders/${ord.orderId}`)}
-                    className="px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold whitespace-nowrap"
-                  >
-                    Order Details &amp; Check Status
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate(`/track-order?code=${encodeURIComponent(ord.orderReference)}`)}
-                    className="px-3.5 py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-semibold whitespace-nowrap"
-                  >
-                    Track Order
-                  </button>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <p className="text-xs text-slate-600">
@@ -647,71 +681,73 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
             ))}
           </div>
 
-          {/* Seller-Controlled Promo Code Entry (never auto-displayed or auto-applied) */}
-          <div className="pt-4 border-t border-slate-200 space-y-2.5 min-w-0">
-            <label htmlFor="checkout-promo-input" className="block text-xs font-semibold text-slate-700">
-              Enter Promo Code
-            </label>
-            <div className="flex gap-2 min-w-0">
-              <div className="relative flex-1 min-w-0">
-                <Tag className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="checkout-promo-input"
-                  type="text"
-                  value={promoInput}
-                  onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleValidatePromo();
-                    }
-                  }}
-                  placeholder="Enter Promo Code"
-                  className="w-full min-w-0 pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono uppercase"
-                />
+          {/* Seller-Controlled Promo Code Entry — only rendered when an active promo applies to cart */}
+          {(hasAvailablePromo || appliedPromos.length > 0) && (
+            <div className="pt-4 border-t border-slate-200 space-y-2.5 min-w-0">
+              <label htmlFor="checkout-promo-input" className="block text-xs font-semibold text-slate-700">
+                Enter Promo Code
+              </label>
+              <div className="flex gap-2 min-w-0">
+                <div className="relative flex-1 min-w-0">
+                  <Tag className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="checkout-promo-input"
+                    type="text"
+                    value={promoInput}
+                    onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleValidatePromo();
+                      }
+                    }}
+                    placeholder="Enter Promo Code"
+                    className="w-full min-w-0 pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono uppercase"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={validatingPromo}
+                  onClick={handleValidatePromo}
+                  className="shrink-0 px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-60 text-xs font-semibold text-white whitespace-nowrap"
+                >
+                  {validatingPromo ? 'Checking...' : 'Apply'}
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={validatingPromo}
-                onClick={handleValidatePromo}
-                className="shrink-0 px-3.5 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-60 text-xs font-semibold text-white whitespace-nowrap"
-              >
-                {validatingPromo ? 'Checking...' : 'Apply'}
-              </button>
-            </div>
-            {promoError && (
-              <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5 break-words">
-                {promoError}
-              </p>
-            )}
+              {promoError && (
+                <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5 break-words">
+                  {promoError}
+                </p>
+              )}
 
-            {appliedPromos.length > 0 && (
-              <div className="space-y-1.5">
-                {appliedPromos.map((ap) => (
-                  <div
-                    key={ap.promoCodeId}
-                    className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-800"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-mono font-bold">{ap.code}</span>
-                      <span className="ml-1.5 font-semibold">({ap.discountPercent}% off)</span>
-                      <span className="block text-[11px] text-emerald-700 truncate">
-                        {ap.title} · {ap.sellerBusinessName} · -GHS {ap.totalDiscount.toFixed(2)}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemovePromoCode(ap.code)}
-                      aria-label={`Remove promo code ${ap.code}`}
-                      className="p-1 rounded hover:bg-emerald-100 text-emerald-700 shrink-0"
+              {appliedPromos.length > 0 && (
+                <div className="space-y-1.5">
+                  {appliedPromos.map((ap) => (
+                    <div
+                      key={ap.promoCodeId}
+                      className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-800"
                     >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+                      <div className="min-w-0">
+                        <span className="font-mono font-bold">{ap.code}</span>
+                        <span className="ml-1.5 font-semibold">({ap.discountPercent}% off)</span>
+                        <span className="block text-[11px] text-emerald-700 truncate">
+                          {ap.title} · {ap.sellerBusinessName} · -GHS {ap.totalDiscount.toFixed(2)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePromoCode(ap.code)}
+                        aria-label={`Remove promo code ${ap.code}`}
+                        className="p-1 rounded hover:bg-emerald-100 text-emerald-700 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="pt-4 border-t border-slate-200 space-y-2 text-sm">
             <div className="flex justify-between text-slate-600">
@@ -737,13 +773,6 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
               <span className="font-mono tabular-nums">GHS {finalTotal.toFixed(2)}</span>
             </div>
           </div>
-
-          {gatewayConfig.isTestMode && (
-            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-950">
-              <strong>Test Mode Active:</strong> Use Ghana MoMo test number{' '}
-              <span className="font-mono font-bold">{gatewayConfig.testMomoNumber || '0551234987'}</span> when prompted for your Mobile Money number.
-            </div>
-          )}
 
           {error && (
             <p className="text-xs text-red-700 bg-red-50 border border-red-200 p-3 rounded-lg">

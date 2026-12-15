@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import { safeTimingEqual } from './security.ts';
 
 export const PLATFORM_FEE_PERCENT = 10;
-export const PAYSTACK_TEST_MOMO_NUMBER = '0551234987';
 export const PAYSTACK_TEST_BANK_CODE = '001';
 export const PAYSTACK_TEST_ACCOUNT_NUMBER = '0000000000';
 export const SELLER_AGREEMENT_VERSION = '2026-01-GHS-10PCT';
@@ -191,7 +190,8 @@ async function paystackRequest<T>(
   };
 
   if (!response.ok || payload.status === false) {
-    const errMsg = payload.message || `Online payment gateway request failed with HTTP ${response.status}.`;
+    const rawMsg = payload.message || `Online payment gateway request failed with HTTP ${response.status}.`;
+    const errMsg = rawMsg.replace(/paystack/gi, 'payment gateway');
     throw new Error(errMsg);
   }
 
@@ -269,7 +269,7 @@ export async function listGhanaProviders(): Promise<PaystackProvider[]> {
 
   if (isPaystackTestMode() && !activeList.some((p) => p.code === PAYSTACK_TEST_BANK_CODE)) {
     activeList.push({
-      name: 'Paystack Test Bank (001)',
+      name: 'Test Mode Payout Bank (001)',
       code: PAYSTACK_TEST_BANK_CODE,
       type: 'ghipss',
       currency: 'GHS',
@@ -345,9 +345,9 @@ export async function upsertSellerSubaccount(params: {
   });
 
   const existingCode = (params.existingSubaccountCode || '').trim();
-  const submitSubaccount = async (bank: string, acc: string) => {
+  const submitSubaccount = async (bank: string, acc: string, forceCreate = false) => {
     const body = buildBody(bank, acc);
-    return existingCode
+    return existingCode && !forceCreate
       ? paystackRequest<Record<string, any>>('PUT', `/subaccount/${encodeURIComponent(existingCode)}`, body)
       : paystackRequest<Record<string, any>>('POST', '/subaccount', body);
   };
@@ -359,13 +359,37 @@ export async function upsertSellerSubaccount(params: {
     data = await submitSubaccount(params.settlementBankCode, params.accountNumber);
   } catch (err: any) {
     const errMsg = String(err?.message || '');
+    const lowerErr = errMsg.toLowerCase();
     if (
+      existingCode &&
+      (lowerErr.includes('not found') ||
+        lowerErr.includes('subaccount') ||
+        lowerErr.includes('does not exist') ||
+        lowerErr.includes('404'))
+    ) {
+      try {
+        data = await submitSubaccount(params.settlementBankCode, params.accountNumber, true);
+      } catch (createErr: any) {
+        const createMsg = String(createErr?.message || '');
+        if (
+          isPaystackTestMode() &&
+          (isPaystackTestResolveLimitError(createMsg) ||
+            createMsg.toLowerCase().includes('account') ||
+            createMsg.toLowerCase().includes('bank'))
+        ) {
+          data = await submitSubaccount(PAYSTACK_TEST_BANK_CODE, PAYSTACK_TEST_ACCOUNT_NUMBER, true);
+          usedTestFallback = true;
+        } else {
+          throw createErr;
+        }
+      }
+    } else if (
       isPaystackTestMode() &&
       (isPaystackTestResolveLimitError(errMsg) ||
-        errMsg.toLowerCase().includes('account') ||
-        errMsg.toLowerCase().includes('bank'))
+        lowerErr.includes('account') ||
+        lowerErr.includes('bank'))
     ) {
-      data = await submitSubaccount(PAYSTACK_TEST_BANK_CODE, PAYSTACK_TEST_ACCOUNT_NUMBER);
+      data = await submitSubaccount(PAYSTACK_TEST_BANK_CODE, PAYSTACK_TEST_ACCOUNT_NUMBER, true);
       usedTestFallback = true;
     } else {
       throw err;

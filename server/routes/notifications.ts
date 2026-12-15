@@ -67,3 +67,28 @@ notificationsRouter.post('/read-all', (req: Request, res: Response) => {
   db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(userId);
   return res.json({ ok: true, ...getNotificationCounts(userId) });
 });
+
+notificationsRouter.delete('/:id', (req: Request, res: Response) => {
+  const userId = req.authUser!.id;
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: 'Invalid notification ID.' });
+  }
+  const del = db
+    .prepare(`DELETE FROM notifications WHERE id = ? AND user_id = ?`)
+    .run(id, userId);
+  if (del.changes === 0) {
+    return res.status(404).json({ error: 'Notification not found.' });
+  }
+  return res.json({ ok: true, ...getNotificationCounts(userId) });
+});
+
+notificationsRouter.delete('/', (req: Request, res: Response) => {
+  const userId = req.authUser!.id;
+  const scope = req.query.scope === 'read' ? 'read' : 'all';
+  const del =
+    scope === 'read'
+      ? db.prepare(`DELETE FROM notifications WHERE user_id = ? AND is_read = 1`).run(userId)
+      : db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(userId);
+  return res.json({ ok: true, deletedCount: del.changes, ...getNotificationCounts(userId) });
+});

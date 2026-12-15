@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Bell, CheckCheck, Menu, ShoppingBag, Volume2, VolumeX, X, LogOut, User } from 'lucide-react';
+import { Bell, CheckCheck, Menu, ShoppingBag, Trash2, Volume2, VolumeX, X, LogOut, User } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
 import { useNotifications } from '../context/NotificationsContext';
@@ -35,6 +35,8 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
     requestDesktopPermission,
     markAsRead,
     markAllAsRead,
+    deleteNotification,
+    clearAllNotifications,
   } = useNotifications();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -228,15 +230,29 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                         </div>
                       </div>
 
-                      {unreadCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={markAllAsRead}
-                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-[#F97316] text-xs font-semibold text-[#0B1F3A] hover:text-[#F97316] transition-colors"
-                        >
-                          <CheckCheck className="w-3.5 h-3.5" />
-                          <span>Mark all notifications as read</span>
-                        </button>
+                      {(unreadCount > 0 || notifications.length > 0) && (
+                        <div className="flex items-center gap-2">
+                          {unreadCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={markAllAsRead}
+                              className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-[#F97316] text-xs font-semibold text-[#0B1F3A] hover:text-[#F97316] transition-colors"
+                            >
+                              <CheckCheck className="w-3.5 h-3.5" />
+                              <span>Mark all read</span>
+                            </button>
+                          )}
+                          {notifications.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void clearAllNotifications()}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:border-red-300 text-xs font-semibold text-slate-600 hover:text-red-700 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Clear all</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -262,41 +278,57 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                         </div>
                       ) : (
                         notifications.map((n) => (
-                          <button
+                          <div
                             key={n.id}
-                            type="button"
-                            onClick={async () => {
-                              if (!n.isRead) await markAsRead(n.id);
-                              setNotifOpen(false);
-                              if (n.link) onNavigate(n.link);
-                            }}
-                            className={`w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors flex items-start gap-2.5 ${
+                            className={`flex items-start gap-2 px-4 py-3 hover:bg-slate-50 transition-colors ${
                               !n.isRead ? 'bg-orange-50/55' : ''
                             }`}
                           >
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 mt-1.5 ${
-                                !n.isRead ? 'bg-[#F97316]' : 'bg-slate-300'
-                              }`}
-                            />
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-start justify-between gap-2">
-                                <span
-                                  className={`text-xs leading-snug break-words ${
-                                    !n.isRead ? 'font-bold text-[#0B1F3A]' : 'font-semibold text-slate-700'
-                                  }`}
-                                >
-                                  {n.title}
-                                </span>
-                                <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0 mt-0.5">
-                                  {formatNotifTimestamp(n.createdAt)}
-                                </span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!n.isRead) await markAsRead(n.id);
+                                setNotifOpen(false);
+                                if (n.link) onNavigate(n.link);
+                              }}
+                              className="flex-1 min-w-0 text-left flex items-start gap-2.5"
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 mt-1.5 ${
+                                  !n.isRead ? 'bg-[#F97316]' : 'bg-slate-300'
+                                }`}
+                              />
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-start justify-between gap-2">
+                                  <span
+                                    className={`text-xs leading-snug break-words ${
+                                      !n.isRead ? 'font-bold text-[#0B1F3A]' : 'font-semibold text-slate-700'
+                                    }`}
+                                  >
+                                    {n.title}
+                                  </span>
+                                  <span className="text-[10px] text-slate-400 whitespace-nowrap shrink-0 mt-0.5">
+                                    {formatNotifTimestamp(n.createdAt)}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words line-clamp-3">
+                                  {n.message}
+                                </p>
                               </div>
-                              <p className="text-xs text-slate-600 mt-1 leading-relaxed break-words line-clamp-3">
-                                {n.message}
-                              </p>
-                            </div>
-                          </button>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void deleteNotification(n.id);
+                              }}
+                              aria-label="Delete notification"
+                              title="Delete notification"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 shrink-0 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         ))
                       )}
                     </div>

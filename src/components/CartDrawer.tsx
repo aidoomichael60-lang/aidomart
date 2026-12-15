@@ -148,7 +148,7 @@ export function CartDrawer({ onNavigate }: CartDrawerProps) {
                               )
                             }
                             aria-label="Decrease quantity"
-                            className="p-1.5 hover:bg-slate-100 text-slate-700"
+                            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center hover:bg-slate-100 text-slate-700"
                           >
                             <Minus className="w-3.5 h-3.5" />
                           </button>
@@ -166,7 +166,7 @@ export function CartDrawer({ onNavigate }: CartDrawerProps) {
                               )
                             }
                             aria-label="Increase quantity"
-                            className="p-1.5 hover:bg-slate-100 disabled:opacity-40 text-slate-700"
+                            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center hover:bg-slate-100 disabled:opacity-40 text-slate-700"
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </button>
@@ -187,7 +187,7 @@ export function CartDrawer({ onNavigate }: CartDrawerProps) {
                         type="button"
                         onClick={() => removeItem(item.product.id, item.selectedVariation)}
                         aria-label="Remove item"
-                        className="p-1.5 text-slate-400 hover:text-red-600"
+                        className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50/60"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

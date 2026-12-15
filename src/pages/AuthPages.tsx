@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, Mail, Phone, Plus, ShieldAlert, Store, User } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -71,6 +71,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const [unverifiedEmailPrompt, setUnverifiedEmailPrompt] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [resendingCode, setResendingCode] = useState(false);
+  const lastAutoOtpRef = useRef('');
 
   // Verify email state
   const [verifyCode, setVerifyCode] = useState(initialQuery?.get('code') || '');
@@ -259,8 +260,9 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     }
   };
 
-  const handleVerifyLoginOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitLoginOtpCode = async (rawCode: string) => {
+    const cleaned = rawCode.trim();
+    if (!cleaned) return;
     setError('');
     setSubmitting(true);
     try {
@@ -268,7 +270,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         '/api/auth/verify-login-code',
         {
           method: 'POST',
-          body: { email: (otpTargetEmail || email).trim(), code: otpCode.trim() },
+          body: { email: (otpTargetEmail || email).trim(), code: cleaned },
         }
       );
       setAuthenticatedUser(data.user, data.csrfToken);
@@ -278,6 +280,23 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  useEffect(() => {
+    if (mode !== 'login' || !otpRequired) {
+      lastAutoOtpRef.current = '';
+      return;
+    }
+    const cleaned = otpCode.replace(/\D/g, '').slice(0, 6);
+    if (cleaned.length === 6 && !submitting && lastAutoOtpRef.current !== cleaned) {
+      lastAutoOtpRef.current = cleaned;
+      void submitLoginOtpCode(cleaned);
+    }
+  }, [mode, otpRequired, otpCode, submitting]);
+
+  const handleVerifyLoginOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitLoginOtpCode(otpCode);
   };
 
   const handleResendLoginOtp = async () => {
@@ -295,6 +314,8 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         }
       );
       setResendCooldown(30);
+      lastAutoOtpRef.current = '';
+      setOtpCode('');
       if (data.emailDelivered) {
         setInfo(data.message);
       } else {
@@ -657,12 +678,19 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   </label>
                   <input
                     type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    autoFocus
                     required
                     value={otpCode}
-                    onChange={(e) => setOtpCode(e.target.value)}
+                    onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                     placeholder="123456"
                     className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg font-mono text-base tracking-widest focus:outline-none focus:ring-2 focus:ring-[#F97316]"
                   />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Signs in automatically as soon as all 6 digits are entered.
+                  </p>
                 </div>
                 {error && (
                   <p className="text-xs text-red-700 bg-red-50 border border-red-200 p-3 rounded-lg">
@@ -697,6 +725,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   <button
                     type="button"
                     onClick={() => {
+                      lastAutoOtpRef.current = '';
                       setOtpRequired(false);
                       setOtpCode('');
                       setError('');

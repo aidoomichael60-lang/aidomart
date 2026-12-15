@@ -2,7 +2,11 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db } from '../db.ts';
 import { createRateLimiter, parsePositiveIntId, sanitizeText } from '../security.ts';
-import { evaluateCartPromotions, normalizePromoCodesInput } from '../promoEngine.ts';
+import {
+  evaluateCartPromotions,
+  hasActivePromotionsForCart,
+  normalizePromoCodesInput,
+} from '../promoEngine.ts';
 import { isPaystackConfigured } from '../paystack.ts';
 
 export const marketplaceRouter = Router();
@@ -718,6 +722,13 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
     },
     products,
   });
+});
+
+marketplaceRouter.post('/promo/availability', (req: Request, res: Response) => {
+  const rawIds = Array.isArray(req.body?.productIds) ? req.body.productIds : [];
+  const productIds = rawIds.map((v: any) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0);
+  const hasAvailablePromo = hasActivePromotionsForCart(productIds, req.authUser?.id ?? null);
+  return res.json({ hasAvailablePromo });
 });
 
 marketplaceRouter.post('/promo/validate', publicLookupLimiter, (req: Request, res: Response) => {

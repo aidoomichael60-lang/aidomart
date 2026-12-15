@@ -2241,7 +2241,9 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                         {rf.events.map((ev) => (
                           <div key={ev.id} className="flex flex-wrap justify-between gap-2 text-[11px] text-slate-600">
                             <span>
-                              <strong className="text-[#0B1F3A]">{ev.stage}</strong>
+                              <strong className="text-[#0B1F3A]">
+                                {ev.stage === 'Processing Paystack Refund' ? 'Processing Online Refund' : ev.stage}
+                              </strong>
                               {ev.note ? ` — ${ev.note}` : ''}
                             </span>
                             <span className="text-slate-400 tabular-nums">

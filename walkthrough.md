@@ -31,6 +31,11 @@ Following the Burp Suite security assessment across Buyer, Seller, and Administr
 - **OAuth Messaging & Notification Polling Hardening**:
   - Restricted OAuth popup `postMessage` target and listener origins strictly to `window.location.origin`.
   - Updated `NotificationsContext` to pause polling when the browser tab is hidden, prevent overlapping requests, and poll every `12s` when visible.
+- **Browser Security Headers, Payment Rate Limiting & Strict Input Validation**:
+  - Added `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `X-Permitted-Cross-Domain-Policies: none`, and conditional HTTPS `Strict-Transport-Security` alongside `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: strict-origin-when-cross-origin`.
+  - Added dedicated rate limiters on checkout (`checkoutLimiter`: `25` requests per 10 minutes) and online payment endpoints (`paymentLimiter`: `30` requests per 10 minutes on account resolution, initialization, verification, and status polling).
+  - Enforced strict integer product IDs and cart quantities (`Number.isInteger(...)`) in `POST /api/orders/checkout` and `evaluateCartPromotions` to reject fractional or malformed quantities, and tightened online payment verification to reject `Cancelled` orders with strict 1-pesewa rounding tolerance.
+  - Enforced safe URI scheme filtering (`http(s):`, `/`, or base64 image data URIs) inside `SafeAssetImage`, and removed all test phone numbers and test-mode hints from API responses and client components.
 
 ---
 
@@ -57,17 +62,20 @@ All checks below were executed end-to-end against the live Express application (
    - Storefront update using `existingUrl: "/uploads/public/../../server/db.ts"` was rejected with `400 Bad Request`.
    - Checkout (`POST /api/orders/checkout`) without `X-CSRF-Token` returned `403 Forbidden`.
    - Checkout from a `Restricted` buyer account returned `403 Forbidden`.
-6. **Checkout Price & Quantity Tampering**:
-   - Negative quantity (`-2`) and excessive quantity (`1000`) returned `400 Bad Request`.
+6. **Checkout Price, Fractional Quantity & Config Hygiene Checks**:
+   - Negative quantity (`-2`), fractional quantity (`1.5`), and excessive quantity (`1000`) returned `400 Bad Request`.
    - Checkout supplying tampered `price: 0.01`, `unitPrice: 0.01`, and `discountPercent: 99` ignored client values, computed total server-side (`2 * GHS 120` with `10%` promo = `GHS 216`), and decremented product stock accurately.
+   - Security headers (`X-Content-Type-Options: nosniff`, `Permissions-Policy`, `X-Permitted-Cross-Domain-Policies: none`) confirmed on live API responses, and `/api/payments/paystack/config` confirmed free of any test phone numbers or test-mode flags.
 7. **Cross-Account Access (IDOR), Public Tracking & Notifications**:
    - Buyer B reading or reporting payment on Buyer A's order returned `404 Not Found`; malformed order ID returned `400 Bad Request`.
    - Public `/api/marketplace/track/:reference` omitted `buyerName`, `buyerEmail`, and `buyerPhone`.
-   - Buyer B marking Buyer A's notification read returned `404 Not Found`; invalid notification ID returned `400 Bad Request`.
-8. **Messaging Guard & Cancelled Order Integrity**:
+   - Buyer B marking Buyer A's notification read or deleting Buyer A's notification returned `404 Not Found`; invalid notification ID returned `400 Bad Request`.
+8. **Messaging Guard, Buyer Archiving & Cancelled Order Integrity**:
    - Seller messaging an unrelated buyer returned `403 Forbidden`.
    - Buyer cancelling order restored inventory (`2 -> 4`); seller attempting to reopen or confirm payment on the cancelled order returned `400 Bad Request`.
+   - Buyer archiving a completed/cancelled order hides it only from buyer history while keeping seller order & analytics records intact.
 9. **Authentication, Session Revocation & Rate Limits**:
    - 5 invalid login OTP attempts triggered `429 Too Many Requests` and invalidated the token so subsequent verification with the valid code returned `400 Bad Request`.
    - `POST /api/auth/logout` and `POST /api/auth/reset-password` immediately invalidated active sessions (`GET /api/auth/me` returned `user: null`) and pending login OTPs.
    - Repeated login requests with rotating emails from one IP hit `429 Too Many Requests`; repeated `/api/marketplace/track/:reference` requests hit `429 Too Many Requests`.
+

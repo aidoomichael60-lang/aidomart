@@ -2,7 +2,13 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import crypto from 'node:crypto';
 import { db, createNotification } from '../db.ts';
-import { escapeHtml, generateOrderReference, parsePositiveIntId, sanitizeText } from '../security.ts';
+import {
+  createRateLimiter,
+  escapeHtml,
+  generateOrderReference,
+  parsePositiveIntId,
+  sanitizeText,
+} from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
 import {
@@ -19,6 +25,12 @@ import {
 } from '../paystack.ts';
 
 export const buyerRouter = Router();
+
+const checkoutLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 25,
+  prefix: 'checkout',
+});
 
 function formatOrderDetail(orderRow: Record<string, any>) {
   const items = db
@@ -194,7 +206,7 @@ function formatOrderDetail(orderRow: Record<string, any>) {
   };
 }
 
-buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (req: Request, res: Response) => {
+buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('buyer'), async (req: Request, res: Response) => {
   try {
     const buyer = req.authUser!;
     if (buyer.accountStatus !== 'Active') {
@@ -214,9 +226,9 @@ buyerRouter.post('/orders/checkout', requireAuth, requireRole('buyer'), async (r
       return res.status(400).json({ error: 'A single checkout cannot exceed 50 line items.' });
     }
     for (const item of rawItems) {
-      const qty = Math.floor(Number(item?.quantity));
+      const qty = Number(item?.quantity);
       if (!Number.isInteger(qty) || qty <= 0 || qty > 999) {
-        return res.status(400).json({ error: 'Each cart item quantity must be between 1 and 999.' });
+        return res.status(400).json({ error: 'Each cart item quantity must be a whole number between 1 and 999.' });
       }
     }
     if (!buyerPhone) {
@@ -531,12 +543,83 @@ buyerRouter.get('/buyer/orders', requireAuth, requireRole('buyer'), (req: Reques
               sp.bank_enabled, sp.bank_name, sp.bank_account_name, sp.bank_account_number, sp.bank_branch, sp.bank_instructions
        FROM orders o
        JOIN seller_profiles sp ON sp.user_id = o.seller_id
-       WHERE o.buyer_id = ?
+       WHERE o.buyer_id = ? AND COALESCE(o.buyer_hidden, 0) = 0
        ORDER BY o.created_at DESC`
     )
     .all(req.authUser!.id) as Record<string, any>[];
 
   return res.json({ orders: rows.map(formatOrderDetail) });
+});
+
+buyerRouter.delete('/buyer/orders/:id/history', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
+  const buyerId = req.authUser!.id;
+  const order = db
+    .prepare(`SELECT id, order_reference, order_status FROM orders WHERE id = ? AND buyer_id = ?`)
+    .get(orderId, buyerId) as { id: number; order_reference: string; order_status: string } | undefined;
+
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  if (!['Completed', 'Cancelled'].includes(order.order_status)) {
+    return res.status(400).json({
+      error: 'Only Completed or Cancelled orders can be cleared from your history.',
+    });
+  }
+
+  const activeRefund = db
+    .prepare(
+      `SELECT stage FROM refund_requests
+       WHERE order_id = ? AND stage NOT IN ('Refunded', 'Admin Rejected', 'Cancelled')`
+    )
+    .get(orderId) as { stage: string } | undefined;
+
+  if (activeRefund) {
+    return res.status(400).json({
+      error: `This order has an active refund claim (${activeRefund.stage}) and cannot be hidden until resolved.`,
+    });
+  }
+
+  db.prepare(`UPDATE orders SET buyer_hidden = 1, updated_at = datetime('now') WHERE id = ? AND buyer_id = ?`).run(
+    orderId,
+    buyerId
+  );
+
+  return res.json({
+    ok: true,
+    message: `Order ${order.order_reference} cleared from your buyer history. Seller & platform audit records remain safely preserved.`,
+  });
+});
+
+buyerRouter.post('/buyer/orders/clear-history', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const buyerId = req.authUser!.id;
+  const upd = db
+    .prepare(
+      `UPDATE orders
+       SET buyer_hidden = 1, updated_at = datetime('now')
+       WHERE buyer_id = ?
+         AND COALESCE(buyer_hidden, 0) = 0
+         AND order_status IN ('Completed', 'Cancelled')
+         AND NOT EXISTS (
+           SELECT 1 FROM refund_requests rr
+           WHERE rr.order_id = orders.id
+             AND rr.stage NOT IN ('Refunded', 'Admin Rejected', 'Cancelled')
+         )`
+    )
+    .run(buyerId);
+
+  return res.json({
+    ok: true,
+    clearedCount: upd.changes,
+    message:
+      upd.changes > 0
+        ? `Cleared ${upd.changes} completed/cancelled ${upd.changes === 1 ? 'order' : 'orders'} from your buyer history.`
+        : 'No completed or cancelled orders eligible to clear right now.',
+  });
 });
 
 buyerRouter.get('/buyer/orders/:id', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {

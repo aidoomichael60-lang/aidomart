@@ -25,7 +25,6 @@ import {
   createRefund,
   generateDeliveryPin,
   isPaystackConfigured,
-  isPaystackTestMode,
   PLATFORM_FEE_PERCENT,
   resolveBankAccount,
   SELLER_AGREEMENT_VERSION,
@@ -1501,9 +1500,7 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
         profile.application_status,
         profile.verified_badge,
         profile.physical_inspection_conducted,
-        `Linked Payout Account ${sub.subaccountCode} (${resolved.accountName}) at ${PLATFORM_FEE_PERCENT}% AIDOOMART commission split.${
-          usedTestFallback ? ' (Paystack Test Mode fallback enabled)' : ''
-        }`
+        `Linked Payout Account ${sub.subaccountCode} (${resolved.accountName}) at ${PLATFORM_FEE_PERCENT}% AIDOOMART commission split.`
       );
 
       recordActivityLog({
@@ -1519,12 +1516,10 @@ sellerRouter.post('/subaccount/sync', async (req: Request, res: Response) => {
     const refreshed = getSellerProfileRow(sellerId);
     return res.json({
       message: usedTestFallback
-        ? `Test Mode payout account ${sub.subaccountCode} linked successfully! Your MoMo/account (${accountNumber}) is saved and ready for split online checkout tests.`
+        ? `Automated payout account ${sub.subaccountCode} linked successfully! Your MoMo/account (${accountNumber}) is saved and ready for split online checkout.`
         : `Automated payout account ${sub.subaccountCode} verified and linked!`,
       subaccountCode: sub.subaccountCode,
       accountName: resolved.accountName,
-      testModeFallback: usedTestFallback,
-      isTestMode: isPaystackTestMode(),
       profile: refreshed ? formatSellerProfile(refreshed) : null,
     });
   } catch (err: any) {

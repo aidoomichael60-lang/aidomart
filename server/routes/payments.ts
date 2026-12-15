@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db, createNotification, recordActivityLog } from '../db.ts';
-import { escapeHtml, parsePositiveIntId, sanitizeText } from '../security.ts';
+import { createRateLimiter, escapeHtml, parsePositiveIntId, sanitizeText } from '../security.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import {
@@ -10,9 +10,7 @@ import {
   generateDeliveryPin,
   initializeTransaction,
   isPaystackConfigured,
-  isPaystackTestMode,
   listGhanaProviders,
-  PAYSTACK_TEST_MOMO_NUMBER,
   PLATFORM_FEE_PERCENT,
   resolveBankAccount,
   SELLER_AGREEMENT_VERSION,
@@ -22,6 +20,12 @@ import {
 } from '../paystack.ts';
 
 export const paymentsRouter = Router();
+
+const paymentLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 30,
+  prefix: 'payments',
+});
 
 interface ConfirmPaystackResult {
   alreadyVerified: boolean;
@@ -76,11 +80,15 @@ export function confirmPaystackPaymentInDb(params: {
     throw new Error(`Invalid payment currency "${params.currency}". Expected GHS.`);
   }
 
+  if (payment.order_status === 'Cancelled') {
+    throw new Error(`Order "${payment.order_reference}" has been cancelled and cannot accept payment confirmation.`);
+  }
+
   const baseItemsTotal = Number(payment.order_total_amount ?? payment.amount_due);
   const charges = calculateCheckoutCharges(baseItemsTotal);
   const expectedPesewas = Math.round(baseItemsTotal * 100);
 
-  if (!Number.isFinite(params.amountPesewas) || params.amountPesewas < expectedPesewas - 5) {
+  if (!Number.isFinite(params.amountPesewas) || params.amountPesewas < expectedPesewas - 1) {
     throw new Error(
       `Paid amount (${(params.amountPesewas / 100).toFixed(2)} GHS) is less than order amount due (${baseItemsTotal.toFixed(
         2
@@ -208,7 +216,7 @@ export function confirmPaystackPaymentInDb(params: {
         2
       )} | Seller 90%: GHS ${charges.sellerPayoutAmount.toFixed(
         2
-      )} | Flat 10% Platform Fee (incl. Paystack fee): GHS ${charges.platformFeeAmount.toFixed(
+      )} | Flat 10% Platform Fee (incl. online gateway fee): GHS ${charges.platformFeeAmount.toFixed(
         2
       )} | Awaiting seller confirmation`,
     });
@@ -275,7 +283,7 @@ async function sendPaystackVerificationEmails(result: ConfirmPaystackResult, bas
       )}</strong>, and the payment gateway has verified it.</p>
       <div style="margin:16px 0;padding:14px 16px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;font-size:13px;">
         <p style="margin:0 0 6px 0;"><strong>Order Total:</strong> GHS ${result.itemsTotalAmount.toFixed(2)}</p>
-        <p style="margin:0 0 6px 0;"><strong>Flat Platform Fee (${PLATFORM_FEE_PERCENT}%, incl. Paystack fee):</strong> -GHS ${result.platformFeeAmount.toFixed(
+        <p style="margin:0 0 6px 0;"><strong>Flat Platform Fee (${PLATFORM_FEE_PERCENT}%, incl. online gateway fee):</strong> -GHS ${result.platformFeeAmount.toFixed(
           2
         )}</p>
         <p style="margin:0;"><strong>Your Seller Payout (90%):</strong> GHS ${result.sellerPayoutAmount.toFixed(2)}</p>
@@ -288,11 +296,8 @@ async function sendPaystackVerificationEmails(result: ConfirmPaystackResult, bas
 }
 
 paymentsRouter.get('/paystack/config', (_req: Request, res: Response) => {
-  const testMode = isPaystackTestMode();
   return res.json({
     configured: isPaystackConfigured(),
-    isTestMode: testMode,
-    testMomoNumber: testMode ? PAYSTACK_TEST_MOMO_NUMBER : null,
     processingFeePercent: 0,
     platformFeePercent: PLATFORM_FEE_PERCENT,
     sellerSharePercent: 100 - PLATFORM_FEE_PERCENT,
@@ -310,11 +315,8 @@ paymentsRouter.get('/paystack/providers', requireAuth, async (_req: Request, res
   }
   try {
     const providers = await listGhanaProviders();
-    const testMode = isPaystackTestMode();
     return res.json({
       providers,
-      isTestMode: testMode,
-      testMomoNumber: testMode ? PAYSTACK_TEST_MOMO_NUMBER : null,
     });
   } catch (err: any) {
     return res.status(502).json({
@@ -325,6 +327,7 @@ paymentsRouter.get('/paystack/providers', requireAuth, async (_req: Request, res
 
 paymentsRouter.post(
   '/paystack/resolve-account',
+  paymentLimiter,
   requireAuth,
   requireRole('seller'),
   async (req: Request, res: Response) => {
@@ -345,7 +348,7 @@ paymentsRouter.post(
 
     try {
       const resolved = await resolveBankAccount(accountNumber, bankCode, fallbackName);
-      return res.json({ resolved, isTestMode: isPaystackTestMode() });
+      return res.json({ resolved });
     } catch (err: any) {
       return res.status(400).json({
         error: err?.message || 'Could not verify this account number right now.',
@@ -356,6 +359,7 @@ paymentsRouter.post(
 
 paymentsRouter.post(
   '/paystack/initialize',
+  paymentLimiter,
   requireAuth,
   requireRole('buyer'),
   async (req: Request, res: Response) => {
@@ -484,8 +488,29 @@ paymentsRouter.post(
         charges,
       });
     } catch (err: any) {
+      const msg = String(err?.message || 'Unable to initialize online checkout right now.');
+      if (/subaccount/i.test(msg) && /(not found|invalid|does not exist)/i.test(msg)) {
+        try {
+          db.prepare(
+            `UPDATE seller_profiles SET paystack_verified = 0, paystack_error = ?, updated_at = datetime('now') WHERE user_id = ?`
+          ).run('Payout link needs re-sync for live payments.', order.seller_id);
+          createNotification({
+            userId: order.seller_id,
+            title: 'Action Required: Refresh Your Live Payout Account',
+            message:
+              'A buyer tried to pay online for your order, but your payout link needs a one-click refresh for live payments. Open Payments & Payouts and click Link Automated Payout Account.',
+            link: '/seller-dashboard?tab=payments',
+            type: 'system',
+          });
+        } catch {
+          // ignore notification error
+        }
+        return res.status(400).json({
+          error: `${order.business_name} needs to refresh their payout link for live payments. We just notified them—please try again shortly.`,
+        });
+      }
       return res.status(502).json({
-        error: err?.message || 'Unable to initialize online checkout right now.',
+        error: msg,
       });
     }
   }
@@ -554,6 +579,7 @@ async function handleVerifyReference(req: Request, res: Response, reference: str
 
 paymentsRouter.get(
   '/paystack/verify/:reference',
+  paymentLimiter,
   requireAuth,
   requireRole('buyer'),
   async (req: Request, res: Response) => {
@@ -567,6 +593,7 @@ paymentsRouter.get(
 
 paymentsRouter.post(
   '/paystack/check-order/:orderId',
+  paymentLimiter,
   requireAuth,
   requireRole('buyer'),
   async (req: Request, res: Response) => {

@@ -515,6 +515,7 @@ export function initDatabase() {
     { col: 'delivery_confirmed_by', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'delivery_confirmed_at', def: `TEXT` },
     { col: 'processing_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'buyer_hidden', def: `INTEGER NOT NULL DEFAULT 0` },
   ];
   for (const { col, def } of missingOrderCols) {
     if (!orderCols.includes(col)) {
