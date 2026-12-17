@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { Request, Response, CookieOptions } from 'express';
-import { db, createNotification, recordActivityLog } from '../db.ts';
+import { db, SINGLE_ADMIN_EMAIL, createNotification, recordActivityLog } from '../db.ts';
 import {
   createRateLimiter,
   escapeHtml,
@@ -143,6 +143,7 @@ function createSessionAndSetCookie(req: Request, res: Response, userId: number) 
   const createdAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + sessionTtlMs).toISOString();
 
+  db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(createdAt);
   db.prepare(
     `INSERT INTO sessions (id, user_id, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
   ).run(sessionId, userId, csrfToken, expiresAt, createdAt);
@@ -206,7 +207,7 @@ async function recordLoginDeviceAndNotify(
 
   const dashboardLink =
     user.role === 'admin'
-      ? '/admin'
+      ? '/myaidoo'
       : user.role === 'seller'
         ? '/seller-dashboard'
         : '/buyer-dashboard';
@@ -342,6 +343,8 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
     let categories: string[] = [];
     let physicalAddress = '';
     let locationCity = '';
+    let ghanaPostGps = '';
+    let ghanaCardNumber = '';
     let deliveryPickupNotes = '';
     let saveAsDraft = false;
     let agreementAccepted = false;
@@ -354,6 +357,8 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
         : [];
       physicalAddress = sanitizeText(req.body?.physicalAddress, 250);
       locationCity = sanitizeText(req.body?.locationCity, 100);
+      ghanaPostGps = sanitizeText(req.body?.ghanaPostGps, 40).toUpperCase();
+      ghanaCardNumber = sanitizeText(req.body?.ghanaCardNumber, 40).toUpperCase();
       deliveryPickupNotes = sanitizeText(req.body?.deliveryPickupNotes, 400);
       saveAsDraft = Boolean(req.body?.saveAsDraft);
       agreementAccepted = Boolean(req.body?.agreementAccepted);
@@ -399,10 +404,10 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
           .prepare(
             `INSERT INTO seller_profiles (
               user_id, legal_name, business_name, email, phone, description,
-              categories_json, physical_address, location_city, delivery_pickup_notes,
-              application_status, verified_badge,
+              categories_json, physical_address, location_city, ghana_post_gps, ghana_card_number,
+              delivery_pickup_notes, application_status, verified_badge,
               agreement_accepted, agreement_version, agreement_accepted_at, agreement_accepted_ip
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
           )
           .run(
             userId,
@@ -414,6 +419,8 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
             JSON.stringify(categories),
             physicalAddress,
             locationCity,
+            ghanaPostGps,
+            ghanaCardNumber,
             deliveryPickupNotes,
             appStatus,
             agreementAccepted ? 1 : 0,
@@ -502,7 +509,7 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
           message: saveAsDraft
             ? `${businessName} (${fullName}, ${email}) registered a seller account (Draft).`
             : `${businessName} (${fullName}, ${email}) submitted a new seller application for review.`,
-          link: '/admin?tab=sellers',
+          link: '/myaidoo?tab=sellers',
           type: 'seller_application',
         });
       } else {
@@ -510,7 +517,7 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
           userId: admin.id,
           title: 'New Buyer Sign-Up',
           message: `${fullName} (${email}) created a new buyer account on AIDOOMART.`,
-          link: '/admin?tab=users',
+          link: '/myaidoo?tab=users',
           type: 'buyer_signup',
         });
       }
@@ -536,7 +543,7 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
           <p style="font-size:13px;color:#475569;">Click below to open Seller Verification and approve or review their application.</p>
         `,
         ctaLabel: 'Review & Approve Seller',
-        ctaUrl: `${baseUrl}/admin?tab=sellers`,
+        ctaUrl: `${baseUrl}/myaidoo?tab=sellers`,
       });
     }
 
@@ -732,6 +739,7 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
     full_name: string;
     phone: string | null;
     role: 'buyer' | 'seller' | 'admin';
+    is_main_admin: number;
     email_verified: number;
     login_2fa_enabled: number;
     sound_enabled: number;
@@ -743,7 +751,7 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
   if (email) {
     const candidate = db
       .prepare(
-        `SELECT id, email, password_hash, full_name, phone, role, email_verified,
+        `SELECT id, email, password_hash, full_name, phone, role, is_main_admin, email_verified,
                 login_2fa_enabled, sound_enabled, account_status
          FROM users WHERE email = ?`
       )
@@ -758,7 +766,7 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
       const placeholders = candidates.map(() => '?').join(', ');
       const rows = db
         .prepare(
-          `SELECT id, email, password_hash, full_name, phone, role, email_verified,
+          `SELECT id, email, password_hash, full_name, phone, role, is_main_admin, email_verified,
                   login_2fa_enabled, sound_enabled, account_status
            FROM users
            WHERE phone IS NOT NULL
@@ -859,6 +867,9 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
       fullName: user.full_name,
       phone: user.phone,
       role: user.role,
+      isMainAdmin:
+        user.role === 'admin' &&
+        (Boolean(user.is_main_admin) || user.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL),
       emailVerified: Boolean(user.email_verified),
       login2faEnabled: Boolean(user.login_2fa_enabled),
       soundEnabled: Boolean(user.sound_enabled),
@@ -879,7 +890,7 @@ authRouter.post('/verify-login-code', verifyLimiter, async (req: Request, res: R
 
   const user = db
     .prepare(
-      `SELECT id, email, full_name, phone, role, email_verified, login_2fa_enabled, sound_enabled, account_status
+      `SELECT id, email, full_name, phone, role, is_main_admin, email_verified, login_2fa_enabled, sound_enabled, account_status
        FROM users WHERE email = ?`
     )
     .get(email) as
@@ -889,6 +900,7 @@ authRouter.post('/verify-login-code', verifyLimiter, async (req: Request, res: R
         full_name: string;
         phone: string | null;
         role: 'buyer' | 'seller' | 'admin';
+        is_main_admin: number;
         email_verified: number;
         login_2fa_enabled: number;
         sound_enabled: number;
@@ -954,6 +966,9 @@ authRouter.post('/verify-login-code', verifyLimiter, async (req: Request, res: R
       fullName: user.full_name,
       phone: user.phone,
       role: user.role,
+      isMainAdmin:
+        user.role === 'admin' &&
+        (Boolean(user.is_main_admin) || user.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL),
       emailVerified: Boolean(user.email_verified),
       login2faEnabled: Boolean(user.login_2fa_enabled),
       soundEnabled: Boolean(user.sound_enabled),
@@ -1051,11 +1066,22 @@ authRouter.post('/forgot-password', authLimiter, async (req: Request, res: Respo
     return res.status(400).json({ error: 'Please enter your email address.' });
   }
 
-  const user = db.prepare(`SELECT id, full_name FROM users WHERE email = ?`).get(email) as
-    | { id: number; full_name: string }
+  const user = db.prepare(`SELECT id, full_name, role, is_main_admin, email FROM users WHERE email = ?`).get(email) as
+    | { id: number; full_name: string; role: string; is_main_admin: number; email: string }
     | undefined;
 
   if (!user) {
+    return res.json({
+      message: 'If an account matches that email, a password reset email will be sent.',
+    });
+  }
+
+  // Delegated administrator passwords can only be reset by the Main Administrator inside Admin Dashboard
+  const isDelegatedAdmin =
+    user.role === 'admin' &&
+    !user.is_main_admin &&
+    user.email.trim().toLowerCase() !== SINGLE_ADMIN_EMAIL;
+  if (isDelegatedAdmin) {
     return res.json({
       message: 'If an account matches that email, a password reset email will be sent.',
     });
@@ -1194,7 +1220,9 @@ function renderOAuthPopupResultHtml(params: {
     provider: params.provider,
     error: params.ok ? undefined : params.message,
   });
-  const fallbackPath = params.ok ? params.redirectPath || '/' : '/login';
+  const fallbackPath = params.ok
+    ? params.redirectPath || '/'
+    : `/login?oauth_error=${encodeURIComponent(params.message)}`;
   const safeMessage = escapeHtml(params.message);
 
   return `<!DOCTYPE html>
@@ -1363,7 +1391,7 @@ async function completeOAuthLogin(
           role === 'seller'
             ? `${cleanFullName} (${normalizedEmail}) registered a seller account via ${providerLabel}.`
             : `${cleanFullName} (${normalizedEmail}) created a buyer account via ${providerLabel}.`,
-        link: role === 'seller' ? '/admin?tab=sellers' : '/admin?tab=users',
+        link: role === 'seller' ? '/myaidoo?tab=sellers' : '/myaidoo?tab=users',
         type: role === 'seller' ? 'seller_application' : 'buyer_signup',
       });
     }
@@ -1384,7 +1412,7 @@ async function completeOAuthLogin(
           </div>
         `,
         ctaLabel: 'Review & Approve Seller',
-        ctaUrl: `${baseUrl}/admin?tab=sellers`,
+        ctaUrl: `${baseUrl}/myaidoo?tab=sellers`,
       });
     }
   } else if (user.account_status === 'Suspended') {
@@ -1396,7 +1424,7 @@ async function completeOAuthLogin(
 
   const redirectPath =
     user.role === 'admin'
-      ? '/admin'
+      ? '/myaidoo'
       : user.role === 'seller'
         ? '/seller-dashboard'
         : '/buyer-dashboard';

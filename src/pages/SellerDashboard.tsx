@@ -5,12 +5,14 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   CreditCard,
   ExternalLink,
   Eye,
   MapPin,
   MessageCircle,
   MessageSquare,
+  Navigation,
   Package,
   Pencil,
   Plus,
@@ -50,6 +52,7 @@ import { PromoManagerPanel } from '../components/PromoManagerPanel';
 import { SellerAgreementCard } from '../components/SellerAgreementCard';
 import { SellerAnalyticsPanel } from '../components/SellerAnalyticsPanel';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { LiveDeliveryMap } from '../components/LiveDeliveryMap';
 import { useLoginGreeting } from '../utils/greeting';
 
 interface SellerDashboardProps {
@@ -108,6 +111,7 @@ const TRACKING_STAGE_PRESETS = [
   'Dispatched / In Transit',
   'Out for Delivery',
   'Ready for Pickup',
+  'Delivered (Awaiting Buyer Confirmation)',
   'Delivered / Completed',
 ];
 
@@ -148,6 +152,14 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [docFeedback, setDocFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [profileFeedback, setProfileFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
+  const [docCategory, setDocCategory] = useState<
+    | 'ghana_card_front'
+    | 'ghana_card_back'
+    | 'business_registration'
+    | 'proof_of_address'
+    | 'supporting_document'
+  >('ghana_card_front');
+  const [deletingDocId, setDeletingDocId] = useState<number | null>(null);
 
   // Business & Verification form state
   const [appForm, setAppForm] = useState({
@@ -156,6 +168,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     phone: '',
     description: '',
     physicalAddress: '',
+    ghanaPostGps: '',
+    ghanaCardNumber: '',
     locationCity: '',
     deliveryPickupNotes: '',
     categories: [] as string[],
@@ -173,6 +187,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     sizesText: '',
     colorsText: '',
     variationsText: '',
+    quantityTiers: [] as Array<{ minQty: string; discountPercent: string }>,
     images: [] as string[],
     published: true,
   });
@@ -207,6 +222,10 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const [pinCompleteOrderId, setPinCompleteOrderId] = useState<number | null>(null);
   const [pinCompleteValue, setPinCompleteValue] = useState('');
   const [submittingPinComplete, setSubmittingPinComplete] = useState(false);
+  const [riderTripUrls, setRiderTripUrls] = useState<Record<number, string>>({});
+  const [generatingRiderLinkId, setGeneratingRiderLinkId] = useState<number | null>(null);
+  const [copiedRiderLinkId, setCopiedRiderLinkId] = useState<number | null>(null);
+  const [mapPreviewOrderId, setMapPreviewOrderId] = useState<number | null>(null);
 
   // Seller Agreement, Paystack Subaccount & Staged Refunds state
   const [agreementChecked, setAgreementChecked] = useState(false);
@@ -256,6 +275,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       phone: p.phone || '',
       description: p.description || '',
       physicalAddress: p.physicalAddress || '',
+      ghanaPostGps: p.ghanaPostGps || '',
+      ghanaCardNumber: p.ghanaCardNumber || '',
       locationCity: p.locationCity || '',
       deliveryPickupNotes: p.deliveryPickupNotes || '',
       categories: p.categories || [],
@@ -338,6 +359,10 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       sizesText: (p.sizes || []).join(', '),
       colorsText: (p.colors || []).join(', '),
       variationsText: p.variations.join(', '),
+      quantityTiers: (p.quantityTiers || []).map((t) => ({
+        minQty: String(t.minQty),
+        discountPercent: String(t.discountPercent),
+      })),
       images: p.images,
       published: p.published,
     });
@@ -434,6 +459,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
   const recommendedChecks = [
     { label: 'Storefront Profile Picture', done: Boolean(profile?.storefrontImage || avatarPreviewUrl) },
     { label: 'Product Categories', done: appForm.categories.length > 0 },
+    { label: 'Ghana Card KYC Uploaded', done: Boolean(appForm.ghanaCardNumber.trim()) && documents.length > 0 },
     { label: 'Automated Payout Account Linked', done: Boolean(profile?.paystackSubaccountCode) },
   ];
 
@@ -457,6 +483,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
           description: appForm.description.trim(),
           phone: appForm.phone.trim(),
           physicalAddress: appForm.physicalAddress.trim(),
+          ghanaPostGps: appForm.ghanaPostGps.trim().toUpperCase(),
+          ghanaCardNumber: appForm.ghanaCardNumber.trim().toUpperCase(),
           locationCity: appForm.locationCity.trim(),
           deliveryPickupNotes: appForm.deliveryPickupNotes.trim(),
           categories: appForm.categories,
@@ -527,6 +555,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
           phone: appForm.phone.trim(),
           description: appForm.description.trim(),
           physicalAddress: appForm.physicalAddress.trim(),
+          ghanaPostGps: appForm.ghanaPostGps.trim().toUpperCase(),
+          ghanaCardNumber: appForm.ghanaCardNumber.trim().toUpperCase(),
           locationCity: appForm.locationCity.trim(),
           deliveryPickupNotes: appForm.deliveryPickupNotes.trim(),
           categories: appForm.categories,
@@ -563,6 +593,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         const res = await apiRequest<{ message: string }>('/api/seller/application/documents', {
           method: 'POST',
           body: {
+            docType: docCategory,
             files: batch.map(({ name, type, dataUrl }) => ({ name, type, dataUrl })),
           },
         });
@@ -570,8 +601,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       }
       const msg =
         prepared.length > 1
-          ? `${prepared.length} verification document(s) uploaded for administrator review.`
-          : lastMessage || 'Verification document uploaded.';
+          ? `${prepared.length} verification document(s) uploaded confidentially for administrator review.`
+          : lastMessage || 'Verification document uploaded confidentially.';
       setDocFeedback({ ok: true, text: msg });
       notifyResult(msg);
       await loadAll();
@@ -582,6 +613,22 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     } finally {
       setUploadingDocs(false);
       e.target.value = '';
+    }
+  };
+
+  const handleDeleteDoc = async (docId: number) => {
+    setDocFeedback(null);
+    setDeletingDocId(docId);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/seller/application/documents/${docId}`, {
+        method: 'DELETE',
+      });
+      setDocFeedback({ ok: true, text: res.message || 'Verification document removed.' });
+      await loadAll();
+    } catch (err: any) {
+      setDocFeedback({ ok: false, text: err?.message || 'Could not remove verification document.' });
+    } finally {
+      setDeletingDocId(null);
     }
   };
 
@@ -756,6 +803,18 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
     const sizes = parseCommaList(prodForm.sizesText);
     const colors = parseCommaList(prodForm.colorsText);
     const variations = parseCommaList(prodForm.variationsText);
+    const quantityTiers = prodForm.quantityTiers
+      .map((t) => ({
+        minQty: Math.floor(Number(t.minQty)),
+        discountPercent: Number(t.discountPercent),
+      }))
+      .filter(
+        (t) =>
+          Number.isFinite(t.minQty) &&
+          t.minQty >= 2 &&
+          Number.isFinite(t.discountPercent) &&
+          t.discountPercent > 0
+      );
     const payload = {
       title: prodForm.title,
       categoryId: Number(prodForm.categoryId),
@@ -765,6 +824,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       sizes,
       colors,
       variations,
+      quantityTiers,
       images: prodForm.images,
       published: prodForm.published,
     };
@@ -794,6 +854,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
         sizesText: '',
         colorsText: '',
         variationsText: '',
+        quantityTiers: [],
         images: [],
         published: true,
       });
@@ -897,6 +958,47 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       notifyResult(err?.message || 'Could not update tracking.', true);
     } finally {
       setSavingTracking(false);
+    }
+  };
+
+  const handleGenerateRiderLink = async (orderId: number) => {
+    setGeneratingRiderLinkId(orderId);
+    try {
+      const res = await apiRequest<{
+        riderTripUrl: string;
+        message: string;
+      }>(`/api/seller/orders/${orderId}/rider-link`, {
+        method: 'POST',
+        body: {},
+      });
+      setRiderTripUrls((prev) => ({ ...prev, [orderId]: res.riderTripUrl }));
+      setMapPreviewOrderId(orderId);
+      notifyResult(res.message);
+      await loadAll();
+    } catch (err: any) {
+      notifyResult(err?.message || 'Could not generate Live Rider GPS link.', true);
+    } finally {
+      setGeneratingRiderLinkId(null);
+    }
+  };
+
+  const handleStopRiderLink = async (orderId: number) => {
+    setGeneratingRiderLinkId(orderId);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/seller/orders/${orderId}/rider-link`, {
+        method: 'DELETE',
+      });
+      setRiderTripUrls((prev) => {
+        const next = { ...prev };
+        delete next[orderId];
+        return next;
+      });
+      notifyResult(res.message);
+      await loadAll();
+    } catch (err: any) {
+      notifyResult(err?.message || 'Could not stop rider link.', true);
+    } finally {
+      setGeneratingRiderLinkId(null);
     }
   };
 
@@ -1406,17 +1508,47 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Physical Business Address *
+                  </label>
+                  <input
+                    type="text"
+                    value={appForm.physicalAddress}
+                    onChange={(e) => setAppForm({ ...appForm, physicalAddress: e.target.value })}
+                    placeholder="Street address, shop number, or landmark..."
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    GhanaPostGPS Digital Address
+                  </label>
+                  <input
+                    type="text"
+                    value={appForm.ghanaPostGps}
+                    onChange={(e) => setAppForm({ ...appForm, ghanaPostGps: e.target.value.toUpperCase() })}
+                    placeholder="e.g. GA-123-4567"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono uppercase"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Physical Business Address *
+                  Ghana Card ID Number (Private Seller KYC)
                 </label>
                 <input
                   type="text"
-                  value={appForm.physicalAddress}
-                  onChange={(e) => setAppForm({ ...appForm, physicalAddress: e.target.value })}
-                  placeholder="Street address, shop number, or landmark..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                  value={appForm.ghanaCardNumber}
+                  onChange={(e) => setAppForm({ ...appForm, ghanaCardNumber: e.target.value.toUpperCase() })}
+                  placeholder="e.g. GHA-123456789-0"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono uppercase"
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Required for seller identity &amp; fraud-prevention verification. Kept strictly confidential for Admin compliance review only under Ghana&apos;s Data Protection Act (Act 843) and never displayed publicly.
+                </p>
               </div>
 
               <div>
@@ -1700,29 +1832,86 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                 )}
               </div>
 
-              {/* Private Verification Documents */}
+              {/* Private Verification Documents & Ghana Card KYC */}
               <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
-                <div>
-                  <h3 className="font-display text-base font-bold text-[#0B1F3A]">
-                    Private Verification Documents
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Upload business registration, national ID, or supporting documents (JPG, PNG, WebP, PDF up to 10 MB). Stored privately for Admin inspection only.
-                  </p>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-[#0B1F3A]">
+                      Private KYC &amp; Verification Documents
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Upload your Ghana Card (front &amp; back), ORC business registration (if registered), or proof of operating address (JPG, PNG, WebP, PDF up to 10 MB).
+                    </p>
+                  </div>
+                  <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                 </div>
 
-                <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold cursor-pointer">
-                  <Upload className="w-4 h-4" />
-                  <span>{uploadingDocs ? 'Uploading Documents...' : 'Upload Verification Documents'}</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept=".jpg,.jpeg,.png,.webp,.pdf"
-                    disabled={uploadingDocs}
-                    onChange={handleDocUpload}
-                    className="hidden"
-                  />
-                </label>
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-700 leading-relaxed">
+                  <strong>Confidentiality Guarantee:</strong> All Ghana Card scans and KYC files are stored in private, non-public storage accessible only to authorized AIDOOMART compliance administrators in accordance with Ghana&apos;s Data Protection Act, 2012 (Act 843). Documents are never shown to buyers or public visitors.
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {[
+                    {
+                      label: 'Ghana Card ID',
+                      ok: Boolean(appForm.ghanaCardNumber.trim()),
+                    },
+                    {
+                      label: 'Ghana Card Front',
+                      ok: documents.some((d) => d.docType === 'ghana_card_front'),
+                    },
+                    {
+                      label: 'Ghana Card Back',
+                      ok: documents.some((d) => d.docType === 'ghana_card_back'),
+                    },
+                  ].map((item) => (
+                    <span
+                      key={item.label}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold ${
+                        item.ok
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-50 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      <CheckCircle2
+                        className={`w-3 h-3 ${item.ok ? 'text-emerald-600' : 'text-slate-400'}`}
+                      />
+                      <span>{item.label}</span>
+                    </span>
+                  ))}
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Document Type to Upload
+                    </label>
+                    <select
+                      value={docCategory}
+                      onChange={(e) => setDocCategory(e.target.value as any)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-medium bg-white"
+                    >
+                      <option value="ghana_card_front">Ghana Card — Front Side (Recommended)</option>
+                      <option value="ghana_card_back">Ghana Card — Back Side (Recommended)</option>
+                      <option value="business_registration">ORC Business Registration Certificate</option>
+                      <option value="proof_of_address">Proof of Operating Address / Utility Bill</option>
+                      <option value="supporting_document">Other Supporting Business Document</option>
+                    </select>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold cursor-pointer">
+                    <Upload className="w-4 h-4" />
+                    <span>{uploadingDocs ? 'Uploading Document...' : 'Upload Selected Document'}</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".jpg,.jpeg,.png,.webp,.pdf"
+                      disabled={uploadingDocs}
+                      onChange={handleDocUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
 
                 {docFeedback && (
                   <p
@@ -1738,14 +1927,42 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
 
                 {documents.length > 0 && (
                   <ul className="divide-y divide-slate-100 border border-slate-200 rounded-lg text-xs">
-                    {documents.map((doc) => (
-                      <li key={doc.id} className="px-3 py-2 flex justify-between gap-2">
-                        <span className="truncate font-medium text-slate-800">{doc.originalName}</span>
-                        <span className="text-slate-400 shrink-0 tabular-nums">
-                          {Math.round(doc.sizeBytes / 1024)} KB
-                        </span>
-                      </li>
-                    ))}
+                    {documents.map((doc) => {
+                      const categoryLabel =
+                        doc.docType === 'ghana_card_front'
+                          ? 'Ghana Card Front'
+                          : doc.docType === 'ghana_card_back'
+                            ? 'Ghana Card Back'
+                            : doc.docType === 'business_registration'
+                              ? 'ORC Registration'
+                              : doc.docType === 'proof_of_address'
+                                ? 'Proof of Address'
+                                : 'Supporting Doc';
+                      return (
+                        <li key={doc.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                              {categoryLabel}
+                            </span>
+                            <span className="truncate font-medium text-slate-800">{doc.originalName}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-slate-400 tabular-nums">
+                              {Math.round(doc.sizeBytes / 1024)} KB
+                            </span>
+                            <button
+                              type="button"
+                              disabled={deletingDocId === doc.id}
+                              onClick={() => handleDeleteDoc(doc.id)}
+                              title="Remove uploaded document"
+                              className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
@@ -1933,6 +2150,100 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                   />
                 </div>
+
+                {/* Bulk / Wholesale Quantity Tier Discounts */}
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0B1F3A]">
+                        Bulk Quantity Discounts (Optional, up to 3 tiers)
+                      </label>
+                      <p className="text-[11px] text-slate-500">
+                        Automatic discount for larger orders. Best single discount applies vs. promo codes.
+                      </p>
+                    </div>
+                    {prodForm.quantityTiers.length < 3 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProdForm((p) => ({
+                            ...p,
+                            quantityTiers: [
+                              ...p.quantityTiers,
+                              {
+                                minQty: String((p.quantityTiers.length + 1) * 5),
+                                discountPercent: String((p.quantityTiers.length + 1) * 5),
+                              },
+                            ],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:border-[#F97316] text-[11px] font-semibold text-[#0B1F3A]"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Add Tier</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {prodForm.quantityTiers.length > 0 && (
+                    <div className="space-y-2">
+                      {prodForm.quantityTiers.map((tier, idx) => (
+                        <div key={idx} className="grid grid-cols-12 gap-2 items-end">
+                          <div className="col-span-5">
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-0.5 truncate">
+                              Min Qty (2+)
+                            </label>
+                            <input
+                              type="number"
+                              min={2}
+                              max={500}
+                              value={tier.minQty}
+                              onChange={(e) => {
+                                const next = [...prodForm.quantityTiers];
+                                next[idx] = { ...next[idx], minQty: e.target.value };
+                                setProdForm({ ...prodForm, quantityTiers: next });
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-base sm:text-xs font-mono"
+                            />
+                          </div>
+                          <div className="col-span-5">
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-0.5 truncate">
+                              Discount %
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={80}
+                              step="0.5"
+                              value={tier.discountPercent}
+                              onChange={(e) => {
+                                const next = [...prodForm.quantityTiers];
+                                next[idx] = { ...next[idx], discountPercent: e.target.value };
+                                setProdForm({ ...prodForm, quantityTiers: next });
+                              }}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-base sm:text-xs font-mono"
+                            />
+                          </div>
+                          <div className="col-span-2 flex justify-end">
+                            <button
+                              type="button"
+                              aria-label="Remove quantity tier"
+                              onClick={() =>
+                                setProdForm((p) => ({
+                                  ...p,
+                                  quantityTiers: p.quantityTiers.filter((_, i) => i !== idx),
+                                }))
+                              }
+                              className="p-2 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Description *</label>
                   <textarea
@@ -2100,6 +2411,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           sizesText: '',
                           colorsText: '',
                           variationsText: '',
+                          quantityTiers: [],
                           images: [],
                           published: true,
                         });
@@ -2315,9 +2627,16 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                           {ord.deliveryAddress ? ` — ${ord.deliveryAddress}` : ''}
                         </span>
                       </div>
-                      <span className="font-mono text-sm font-bold text-[#F97316] tabular-nums">
-                        GHS {ord.totalAmount.toFixed(2)}
-                      </span>
+                      <div className="text-right shrink-0 space-y-0.5">
+                        <span className="font-mono text-sm font-bold text-[#F97316] tabular-nums block">
+                          GHS {ord.totalAmount.toFixed(2)}
+                        </span>
+                        {ord.payment?.escrowStatus && ord.payment.escrowStatus !== 'Not Funded' && (
+                          <span className="text-[11px] font-semibold text-[#0B1F3A] block">
+                            Escrow: {ord.payment.escrowStatus}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="text-xs text-slate-700 space-y-1">
@@ -2362,7 +2681,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         )}
                         {ord.deliveryConfirmedAt && (
                           <p className="text-emerald-700 font-semibold">
-                            Delivery Verified (
+                            Order Received (
                             {ord.deliveryConfirmedBy === 'buyer'
                               ? 'Confirmed by Buyer'
                               : 'Confirmed via Buyer PIN'}
@@ -2371,6 +2690,35 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         )}
                       </div>
                       <div className="flex flex-wrap gap-2">
+                        {ord.orderStatus !== 'Completed' && ord.orderStatus !== 'Cancelled' && (
+                          <button
+                            type="button"
+                            disabled={generatingRiderLinkId === ord.id}
+                            onClick={() => handleGenerateRiderLink(ord.id)}
+                            className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-60 text-white text-xs font-semibold"
+                          >
+                            <Navigation className="w-3.5 h-3.5" />
+                            <span>
+                              {generatingRiderLinkId === ord.id
+                                ? 'Generating...'
+                                : riderTripUrls[ord.id] || ord.hasRiderLink
+                                  ? 'New Rider GPS Link'
+                                  : 'Live Rider GPS Link'}
+                            </span>
+                          </button>
+                        )}
+                        {ord.orderStatus !== 'Cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMapPreviewOrderId((prev) => (prev === ord.id ? null : ord.id))
+                            }
+                            className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1F3A] text-xs font-semibold"
+                          >
+                            <MapPin className="w-3.5 h-3.5 text-[#F97316]" />
+                            <span>{mapPreviewOrderId === ord.id ? 'Hide 3D Map' : '3D Route Map'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openTrackingEditor(ord)}
@@ -2391,6 +2739,132 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                         )}
                       </div>
                     </div>
+
+                    {(riderTripUrls[ord.id] || ord.hasRiderLink || ord.riderTrackingActive) &&
+                      ord.orderStatus !== 'Completed' &&
+                      ord.orderStatus !== 'Cancelled' && (
+                        <div className="p-3.5 rounded-xl bg-orange-50/70 border border-orange-200 space-y-2.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-bold text-[#0B1F3A] flex items-center gap-1.5">
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  ord.riderTrackingActive
+                                    ? 'bg-emerald-500 animate-pulse'
+                                    : 'bg-[#F97316]'
+                                }`}
+                              />
+                              {ord.riderTrackingActive
+                                ? 'Rider Live 3D GPS Streaming Now'
+                                : 'Rider Live GPS Link Active'}
+                            </span>
+                            {ord.riderUpdatedAt && (
+                              <span className="text-[11px] text-slate-600 tabular-nums">
+                                Last GPS: {new Date(ord.riderUpdatedAt).toLocaleTimeString()}
+                                {typeof ord.riderSpeedKmh === 'number' && ord.riderSpeedKmh > 0
+                                  ? ` · ${ord.riderSpeedKmh} km/h`
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {riderTripUrls[ord.id] ? (
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                              <input
+                                type="text"
+                                readOnly
+                                value={riderTripUrls[ord.id]}
+                                className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-orange-200 bg-white font-mono text-[11px] text-[#0B1F3A]"
+                              />
+                              <div className="flex flex-wrap gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(riderTripUrls[ord.id]);
+                                    setCopiedRiderLinkId(ord.id);
+                                    setTimeout(() => setCopiedRiderLinkId(null), 2000);
+                                  }}
+                                  className="inline-flex items-center gap-1 min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0B1F3A] text-white text-[11px] font-semibold"
+                                >
+                                  <ClipboardCopy className="w-3.5 h-3.5" />
+                                  <span>{copiedRiderLinkId === ord.id ? 'Copied' : 'Copy Link'}</span>
+                                </button>
+                                <a
+                                  href={`https://wa.me/?text=${encodeURIComponent(
+                                    `AIDOOMART Dispatch Trip (${ord.orderReference})\nStore: ${
+                                      profile?.businessName || 'Seller'
+                                    }\nDrop-off: ${
+                                      ord.deliveryAddress || 'Customer Location'
+                                    }\nBuyer Phone: ${
+                                      ord.buyerPhone
+                                    }\n\nOpen this link on your phone and tap "Start Live 3D Motorbike Tracking".\nAt drop-off, ask the buyer for their 6-digit Handover PIN and enter it on this same page to complete delivery:\n${
+                                      riderTripUrls[ord.id]
+                                    }`
+                                  )}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+                                >
+                                  <WhatsAppIcon className="w-3.5 h-3.5" />
+                                  <span>Send to Rider</span>
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const u = new URL(riderTripUrls[ord.id]);
+                                    onNavigate(u.pathname + u.search);
+                                  }}
+                                  className="inline-flex items-center gap-1 min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1F3A] text-[11px] font-semibold"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>Open</span>
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-600">
+                              A rider link is active for this order. Click <strong>New Rider GPS Link</strong> above if you need to copy or share a fresh link with another rider.
+                            </p>
+                          )}
+
+                          <p className="text-[11px] text-slate-600">
+                            <strong>Courier Handover:</strong> Send this link to your rider. At delivery, the rider asks the buyer for their private 6-digit PIN and enters it on that page to mark the order Completed.
+                          </p>
+
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={generatingRiderLinkId === ord.id}
+                              onClick={() => handleStopRiderLink(ord.id)}
+                              className="text-[11px] font-semibold text-red-700 hover:underline"
+                            >
+                              Revoke Rider GPS Link
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                    {mapPreviewOrderId === ord.id && ord.orderStatus !== 'Cancelled' && (
+                      <LiveDeliveryMap
+                        orderReference={ord.orderReference}
+                        sellerName={profile?.businessName || ord.sellerBusinessName}
+                        sellerCity={profile?.locationCity}
+                        dropoffLabel={ord.deliveryAddress || ord.trackingLocation}
+                        fulfillmentMethod={ord.fulfillmentMethod}
+                        orderStatus={ord.orderStatus}
+                        trackingStage={ord.trackingStage}
+                        pickupLat={ord.pickupLat}
+                        pickupLng={ord.pickupLng}
+                        dropoffLat={ord.dropoffLat}
+                        dropoffLng={ord.dropoffLng}
+                        riderTrackingActive={ord.riderTrackingActive}
+                        riderLat={ord.riderLat}
+                        riderLng={ord.riderLng}
+                        riderHeading={ord.riderHeading}
+                        riderSpeedKmh={ord.riderSpeedKmh}
+                        riderUpdatedAt={ord.riderUpdatedAt}
+                        heightClass="h-[260px] sm:h-[320px]"
+                      />
+                    )}
 
                     {trackingOrderId === ord.id && (
                       <form
@@ -2418,6 +2892,11 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                                 </option>
                               ))}
                             </select>
+                            {trackingForm.trackingStage === 'Delivered (Awaiting Buyer Confirmation)' && (
+                              <p className="text-[11px] text-emerald-700 font-medium mt-1">
+                                Saving this sends a direct alert asking the buyer to confirm receipt.
+                              </p>
+                            )}
                           </div>
                           <div>
                             <label className="block text-[11px] font-semibold text-slate-700 mb-1">
@@ -2527,7 +3006,8 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
                             />
                           </div>
-                          {trackingForm.orderStatus === 'Completed' &&
+                          {(trackingForm.orderStatus === 'Completed' ||
+                            trackingForm.trackingStage === 'Delivered / Completed') &&
                             ord.deliveryConfirmedBy !== 'buyer' && (
                               <div className="sm:col-span-2">
                                 <label className="block text-[11px] font-semibold text-emerald-800 mb-1">
@@ -2967,7 +3447,7 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                   <span>Automated Split Payout Account (90% Seller / 10% Platform)</span>
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts. AIDOOMART applies a flat 10% platform commission (which includes online gateway processing fees), so your 90% share settles intact.
+                  Link your Ghanaian Mobile Money wallet or bank account to receive automated 90% payouts. AIDOOMART applies a flat 10% platform commission (which includes online gateway processing fees), so your 90% share settles intact. The verified settlement account name should match your legal name on your Ghana Card or your registered business name.
                 </p>
               </div>
               {profile?.paystackSubaccountCode ? (
@@ -3173,6 +3653,19 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
                               GATEWAY VERIFIED
                             </span>
                           )}
+                          {ord.payment?.escrowStatus && ord.payment.escrowStatus !== 'Not Funded' && (
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
+                                ord.payment.escrowStatus === 'Released on Delivery PIN'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : ord.payment.escrowStatus === 'Disputed / Frozen'
+                                    ? 'bg-red-100 text-red-800'
+                                    : 'bg-slate-100 text-[#0B1F3A]'
+                              }`}
+                            >
+                              Escrow: {ord.payment.escrowStatus}
+                            </span>
+                          )}
                           <span className="font-semibold text-[#F97316]">{ord.payment?.status}</span>
                         </div>
                       </div>
@@ -3267,7 +3760,13 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
       )}
 
       {/* PROMOTIONS */}
-      {tab === 'promotions' && <PromoManagerPanel sellerProducts={products} />}
+      {tab === 'promotions' && (
+        <PromoManagerPanel
+          sellerProducts={products}
+          sellerUserId={user.id}
+          sellerBusinessName={profile?.businessName}
+        />
+      )}
 
       {/* COMPLAINTS & REVIEWS */}
       {tab === 'feedback' && (

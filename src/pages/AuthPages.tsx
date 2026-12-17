@@ -89,6 +89,8 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const [businessName, setBusinessName] = useState('');
   const [businessDescription, setBusinessDescription] = useState('');
   const [physicalAddress, setPhysicalAddress] = useState('');
+  const [ghanaPostGps, setGhanaPostGps] = useState('');
+  const [ghanaCardNumber, setGhanaCardNumber] = useState('');
   const [locationCity, setLocationCity] = useState('');
   const [deliveryPickupNotes, setDeliveryPickupNotes] = useState('');
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -118,10 +120,12 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     const qCode = initialQuery?.get('code');
     const qToken = initialQuery?.get('token');
     const qRole = initialQuery?.get('role');
+    const qOauthError = initialQuery?.get('oauth_error');
     if (qEmail) setEmail(qEmail);
     if (qCode) setVerifyCode(qCode);
     if (qToken) setResetToken(qToken);
     if (qRole === 'seller' || qRole === 'buyer') setRegRole(qRole);
+    if (qOauthError) setError(qOauthError);
   }, [mode, initialQuery]);
 
   const pwChecks = useMemo(
@@ -130,7 +134,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   );
 
   const redirectAfterLogin = (u: AuthUser) => {
-    if (u.role === 'admin') onNavigate('/admin');
+    if (u.role === 'admin') onNavigate('/myaidoo');
     else if (u.role === 'seller') onNavigate('/seller-dashboard');
     else onNavigate('/buyer-dashboard');
   };
@@ -176,13 +180,20 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     setError('');
     setInfo('');
     setOauthLoading('google');
-    try {
-      const roleParam = mode === 'register' ? `?role=${regRole}` : '';
-      const data = await apiRequest<{ url: string }>(
-        `/api/auth/oauth/google/url${roleParam}`
-      );
-      const popup = window.open(
-        data.url,
+
+    const inIframe = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
+    // Open popup synchronously before await when running inside an iframe so browsers do not block it
+    let popup: Window | null = null;
+    if (inIframe) {
+      popup = window.open(
+        'about:blank',
         'aidomart_oauth_popup',
         'width=560,height=680,scrollbars=yes,resizable=yes'
       );
@@ -191,8 +202,29 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         setError('Popup was blocked by your browser. Please allow popups for this site and try again.');
         return;
       }
+      try {
+        popup.document.title = 'Connecting to Google — AIDOOMART';
+        popup.document.body.innerHTML =
+          '<p style="font-family:sans-serif;text-align:center;margin-top:64px;color:#0B1F3A;">Connecting to Google Sign-In...</p>';
+      } catch {
+        // ignore cross-origin restrictions
+      }
+    }
+
+    try {
+      const roleParam = mode === 'register' ? `?role=${regRole}` : '';
+      const data = await apiRequest<{ url: string }>(
+        `/api/auth/oauth/google/url${roleParam}`
+      );
+
+      if (!inIframe || !popup) {
+        window.location.assign(data.url);
+        return;
+      }
+
+      popup.location.href = data.url;
       const closeWatcher = window.setInterval(async () => {
-        if (popup.closed) {
+        if (popup!.closed) {
           window.clearInterval(closeWatcher);
           try {
             const me = await apiRequest<{ user: AuthUser | null; csrfToken: string | null }>(
@@ -211,6 +243,9 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         }
       }, 500);
     } catch (err: any) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
       setOauthLoading(null);
       setError(err.message || 'Unable to start Google Sign-In.');
     }
@@ -355,6 +390,8 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
           businessName: businessName.trim(),
           businessDescription: businessDescription.trim(),
           physicalAddress: physicalAddress.trim(),
+          ghanaPostGps: ghanaPostGps.trim().toUpperCase(),
+          ghanaCardNumber: ghanaCardNumber.trim().toUpperCase(),
           locationCity: locationCity.trim(),
           deliveryPickupNotes: deliveryPickupNotes.trim(),
           categories: selectedCategories,
@@ -909,17 +946,48 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                     </div>
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Physical Business Address &amp; Location Details *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={physicalAddress}
+                        onChange={(e) => setPhysicalAddress(e.target.value)}
+                        placeholder="Street address, shop number, or landmark"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        GhanaPostGPS Digital Address
+                      </label>
+                      <input
+                        type="text"
+                        value={ghanaPostGps}
+                        onChange={(e) => setGhanaPostGps(e.target.value.toUpperCase())}
+                        placeholder="e.g. GA-123-4567"
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono uppercase"
+                      />
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Physical Business Address & Location Details *
+                      Ghana Card ID Number (For Seller KYC Verification)
                     </label>
                     <input
                       type="text"
-                      required
-                      value={physicalAddress}
-                      onChange={(e) => setPhysicalAddress(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                      value={ghanaCardNumber}
+                      onChange={(e) => setGhanaCardNumber(e.target.value.toUpperCase())}
+                      placeholder="e.g. GHA-123456789-0"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-mono uppercase"
                     />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Used solely for seller identity &amp; anti-fraud verification under Ghana&apos;s Data Protection Act (Act 843). Never shown publicly to buyers.
+                    </p>
                   </div>
 
                   <div>
@@ -1053,6 +1121,41 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   </button>
                 )}
               </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed text-center">
+                By creating an account on AIDOOMART, you acknowledge our{' '}
+                <a
+                  href="/terms"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                >
+                  Terms of Service
+                </a>
+                ,{' '}
+                <a
+                  href="/privacy-policy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                >
+                  Privacy Policy
+                </a>
+                {regRole === 'seller' && (
+                  <>
+                    , and{' '}
+                    <a
+                      href="/seller-policy"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                    >
+                      Seller Policy
+                    </a>
+                  </>
+                )}
+                .
+              </p>
 
               <div className="relative py-1">
                 <div className="absolute inset-0 flex items-center">

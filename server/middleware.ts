@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import multer from 'multer';
 import crypto from 'node:crypto';
-import { db, IS_SERVERLESS } from './db.ts';
-import { parseCookies, safeTimingEqual, verifySessionCookie } from './security.ts';
+import { db, IS_SERVERLESS, SINGLE_ADMIN_EMAIL } from './db.ts';
+import { detectFileMagicMime, parseCookies, safeTimingEqual, verifySessionCookie } from './security.ts';
 
 export interface AuthenticatedUser {
   id: number;
@@ -12,6 +12,7 @@ export interface AuthenticatedUser {
   fullName: string;
   phone: string | null;
   role: 'buyer' | 'seller' | 'admin';
+  isMainAdmin: boolean;
   emailVerified: boolean;
   login2faEnabled: boolean;
   soundEnabled: boolean;
@@ -112,13 +113,63 @@ export const privateDocUpload = multer({
   },
 });
 
-export function maybeMultipart(multerMiddleware: (req: Request, res: Response, next: NextFunction) => void) {
+function readFileHeaderBytes(filePath: string, length = 16): Buffer {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    const bytesRead = fs.readSync(fd, buf, 0, length, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function maybeMultipart(
+  multerMiddleware: (req: Request, res: Response, next: NextFunction) => void,
+  kind: 'image' | 'document' = 'image'
+) {
   return (req: Request, res: Response, next: NextFunction) => {
     const ct = (req.headers['content-type'] || '').toLowerCase();
-    if (ct.includes('multipart/form-data')) {
-      return multerMiddleware(req, res, next);
+    if (!ct.includes('multipart/form-data')) {
+      return next();
     }
-    return next();
+    return multerMiddleware(req, res, (err?: any) => {
+      if (err) return next(err);
+
+      const uploadedFiles: Express.Multer.File[] = Array.isArray(req.files)
+        ? req.files
+        : req.file
+          ? [req.file]
+          : [];
+
+      for (const f of uploadedFiles) {
+        let detectedMime: string | null = null;
+        try {
+          const headerBuf = readFileHeaderBytes(f.path, 16);
+          detectedMime = detectFileMagicMime(headerBuf, kind);
+        } catch {
+          detectedMime = null;
+        }
+        if (!detectedMime) {
+          for (const cleanup of uploadedFiles) {
+            try {
+              if (cleanup.path && fs.existsSync(cleanup.path)) {
+                fs.unlinkSync(cleanup.path);
+              }
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+          return res.status(400).json({
+            error:
+              kind === 'image'
+                ? 'Invalid or corrupted image file signature. Only authentic JPG, PNG, WebP, GIF, or AVIF images are allowed.'
+                : 'Invalid or corrupted document file signature. Only authentic JPG, PNG, WebP, or PDF documents are allowed.',
+          });
+        }
+      }
+      return next();
+    });
   };
 }
 
@@ -191,14 +242,25 @@ export function saveBase64Files(
       throw err;
     }
 
-    const ext = MIME_TO_EXT[mimeType] || (options.kind === 'image' ? '.jpg' : '.pdf');
+    const detectedMime = detectFileMagicMime(buf.subarray(0, 16), options.kind);
+    if (!detectedMime || !allowedSet.has(detectedMime)) {
+      const err = new Error(
+        options.kind === 'image'
+          ? 'Invalid or corrupted image signature. Please upload an authentic JPG, PNG, WebP, or GIF image.'
+          : 'Invalid or corrupted document signature. Please upload an authentic JPG, PNG, WebP, or PDF document.'
+      ) as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    }
+
+    const ext = MIME_TO_EXT[detectedMime] || (options.kind === 'image' ? '.jpg' : '.pdf');
     const filename = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`;
     fs.writeFileSync(path.join(options.destDir, filename), buf);
 
     saved.push({
       filename,
       originalName: rawName.slice(0, 180) || filename,
-      mimeType,
+      mimeType: detectedMime,
       sizeBytes: buf.length,
     });
   }
@@ -221,7 +283,7 @@ export function attachSession(req: Request, _res: Response, next: NextFunction) 
   const row = db
     .prepare(
       `SELECT s.id AS session_id, s.csrf_token, s.expires_at, s.created_at AS session_created_at,
-              u.id, u.email, u.full_name, u.phone, u.role, u.email_verified,
+              u.id, u.email, u.full_name, u.phone, u.role, u.is_main_admin, u.email_verified,
               u.login_2fa_enabled, u.sound_enabled, u.account_status
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -238,6 +300,7 @@ export function attachSession(req: Request, _res: Response, next: NextFunction) 
         full_name: string;
         phone: string | null;
         role: 'buyer' | 'seller' | 'admin';
+        is_main_admin: number;
         email_verified: number;
         login_2fa_enabled: number;
         sound_enabled: number;
@@ -266,6 +329,10 @@ export function attachSession(req: Request, _res: Response, next: NextFunction) 
       : `${row.session_created_at.replace(' ', 'T')}Z`
     : new Date().toISOString();
 
+  const isMainAdmin =
+    row.role === 'admin' &&
+    (Boolean(row.is_main_admin) || row.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL);
+
   req.sessionId = row.session_id;
   req.csrfToken = row.csrf_token;
   req.authUser = {
@@ -274,6 +341,7 @@ export function attachSession(req: Request, _res: Response, next: NextFunction) 
     fullName: row.full_name,
     phone: row.phone,
     role: row.role,
+    isMainAdmin,
     emailVerified: Boolean(row.email_verified),
     login2faEnabled: Boolean(row.login_2fa_enabled),
     soundEnabled: Boolean(row.sound_enabled),
@@ -305,6 +373,16 @@ export function requireRole(...roles: Array<'buyer' | 'seller' | 'admin'>) {
   };
 }
 
+export function requireMainAdmin(req: Request, res: Response, next: NextFunction) {
+  if (!req.authUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (req.authUser.role !== 'admin' || !req.authUser.isMainAdmin) {
+    return res.status(403).json({ error: 'Only the Main Administrator can manage administrator accounts.' });
+  }
+  return next();
+}
+
 const CSRF_EXEMPT_AUTH_PATHS = new Set([
   '/auth/register',
   '/auth/login',
@@ -319,6 +397,7 @@ const CSRF_EXEMPT_AUTH_PATHS = new Set([
 export function requireCsrf(req: Request, res: Response, next: NextFunction) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   if (CSRF_EXEMPT_AUTH_PATHS.has(req.path)) return next();
+  if (req.path.startsWith('/marketplace/rider-trip/')) return next();
   if (!req.authUser || !req.csrfToken) return next();
   const headerToken = req.headers['x-csrf-token'];
   if (typeof headerToken !== 'string' || !safeTimingEqual(headerToken, req.csrfToken)) {
@@ -336,14 +415,17 @@ export function getAppBaseUrl(req: Request): string {
   ) {
     return envAppUrl.replace(/\/+$/, '');
   }
+  const fwdProto = (req.headers['x-forwarded-proto'] as string) || '';
+  const proto = fwdProto.split(',')[0].trim() || req.protocol || 'https';
+  const fwdHost = (req.headers['x-forwarded-host'] as string) || '';
+  const host = fwdHost.split(',')[0].trim() || req.get('host') || '';
+  if (host && !/\.amazonaws\.com$/i.test(host)) {
+    return `${proto}://${host}`;
+  }
   if (IS_SERVERLESS && process.env.URL) {
     return process.env.URL.replace(/\/+$/, '');
   }
-  const fwdProto = (req.headers['x-forwarded-proto'] as string) || '';
-  const proto = fwdProto.split(',')[0].trim() || req.protocol || 'http';
-  const fwdHost = (req.headers['x-forwarded-host'] as string) || '';
-  const host = fwdHost.split(',')[0].trim() || req.get('host') || 'localhost:3000';
-  return `${proto}://${host}`;
+  return `${proto}://localhost:3000`;
 }
 
 export function getPlatformSetting(key: string, fallback: string): string {

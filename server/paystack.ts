@@ -191,6 +191,15 @@ async function paystackRequest<T>(
 
   if (!response.ok || payload.status === false) {
     const rawMsg = payload.message || `Online payment gateway request failed with HTTP ${response.status}.`;
+    if (
+      response.status === 401 ||
+      /invalid\s*key|secret\s*key|authorization\s*key|authentication\s*failed/i.test(rawMsg)
+    ) {
+      console.error('Payment gateway authentication failure:', response.status, rawMsg);
+      throw new Error(
+        'Online payout & payment verification is temporarily unavailable while gateway activation is in progress. Please try again shortly.'
+      );
+    }
     const errMsg = rawMsg.replace(/paystack/gi, 'payment gateway');
     throw new Error(errMsg);
   }

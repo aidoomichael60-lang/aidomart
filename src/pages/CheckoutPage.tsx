@@ -31,6 +31,7 @@ interface EvaluatedLineItem {
   originalLineTotal: number;
   appliedPromoCode: string | null;
   appliedPromoTitle: string | null;
+  discountSource?: 'promo' | 'quantity_tier' | null;
   discountPercent: number;
   discountAmount: number;
   finalLineTotal: number;
@@ -189,23 +190,50 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
     [items]
   );
 
-  // Re-evaluate already applied codes if cart items/quantities change
-  useEffect(() => {
-    if (appliedCodes.length === 0) {
-      setAppliedPromos([]);
-      setEvaluatedItems([]);
-      setServerTotals(null);
-      return;
-    }
-    revalidateCodes(appliedCodes, true).then((ok) => {
-      if (!ok) {
-        setAppliedCodes([]);
+  const evaluatePricing = useCallback(
+    async (codesToCheck: string[]) => {
+      if (items.length === 0) {
         setAppliedPromos([]);
         setEvaluatedItems([]);
         setServerTotals(null);
+        return;
       }
-    });
-  }, [items, appliedCodes, revalidateCodes]);
+      try {
+        const res = await apiRequest<{
+          appliedPromos: AppliedPromoInfo[];
+          items: EvaluatedLineItem[];
+          subtotalAmount: number;
+          discountAmount: number;
+          finalTotalAmount: number;
+        }>('/api/marketplace/pricing/evaluate', {
+          method: 'POST',
+          body: {
+            codes: codesToCheck,
+            items: items.map((it) => ({
+              productId: it.product.id,
+              quantity: it.quantity,
+              selectedVariation: it.selectedVariation,
+            })),
+          },
+        });
+        setAppliedPromos(res.appliedPromos || []);
+        setEvaluatedItems(res.items || []);
+        setServerTotals({
+          subtotalAmount: res.subtotalAmount,
+          discountAmount: res.discountAmount,
+          finalTotalAmount: res.finalTotalAmount,
+        });
+      } catch {
+        // fallback gracefully if transient error
+      }
+    },
+    [items]
+  );
+
+  // Re-evaluate automatic bulk quantity tiers and any applied promo codes whenever cart or codes change
+  useEffect(() => {
+    evaluatePricing(appliedCodes);
+  }, [items, appliedCodes, evaluatePricing]);
 
   const evaluatedByProductId = useMemo(() => {
     const map = new Map<number, EvaluatedLineItem>();
@@ -213,6 +241,15 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
       map.set(ev.productId, ev);
     }
     return map;
+  }, [evaluatedItems]);
+
+  const bulkSavingsTotal = useMemo(() => {
+    return Number(
+      evaluatedItems
+        .filter((ev) => ev.discountSource === 'quantity_tier' && ev.discountAmount > 0)
+        .reduce((sum, ev) => sum + Number(ev.discountAmount || 0), 0)
+        .toFixed(2)
+    );
   }, [evaluatedItems]);
 
   const displaySubtotal = serverTotals ? serverTotals.subtotalAmount : subtotal;
@@ -242,13 +279,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
     setPromoError('');
     const nextCodes = appliedCodes.filter((c) => c !== codeToRemove);
     setAppliedCodes(nextCodes);
-    if (nextCodes.length > 0) {
-      await revalidateCodes(nextCodes, true);
-    } else {
-      setAppliedPromos([]);
-      setEvaluatedItems([]);
-      setServerTotals(null);
-    }
+    await evaluatePricing(nextCodes);
   };
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
@@ -657,13 +688,15 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                       </div>
 
                       {!isUnavailable && (
-                        <div className="flex items-center justify-between text-[11px]">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
                           {hasPromo && ev ? (
                             <>
-                              <span className="font-semibold text-emerald-700">
-                                Promo {ev.appliedPromoCode}: {ev.discountPercent}% OFF
+                              <span className="font-semibold text-emerald-700 min-w-0">
+                                {ev.discountSource === 'quantity_tier'
+                                  ? `Bulk Tier (${ev.quantity}+ units): ${ev.discountPercent}% OFF`
+                                  : `Promo ${ev.appliedPromoCode}: ${ev.discountPercent}% OFF`}
                               </span>
-                              <span className="font-mono text-emerald-700 tabular-nums">
+                              <span className="font-mono text-emerald-700 tabular-nums shrink-0">
                                 -GHS {ev.discountAmount.toFixed(2)}
                               </span>
                             </>
@@ -762,6 +795,12 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                 <span className="font-mono tabular-nums">-GHS {ap.totalDiscount.toFixed(2)}</span>
               </div>
             ))}
+            {bulkSavingsTotal > 0 && (
+              <div className="flex justify-between text-emerald-700 text-xs">
+                <span>Bulk Quantity Tier Discount</span>
+                <span className="font-mono tabular-nums">-GHS {bulkSavingsTotal.toFixed(2)}</span>
+              </div>
+            )}
             {discountAmount > 0 && (
               <div className="flex justify-between text-emerald-700 font-semibold">
                 <span>Total Deducted</span>

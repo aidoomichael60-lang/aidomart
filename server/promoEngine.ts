@@ -17,6 +17,42 @@ export function computePromotionStatus(row: {
   return 'Active';
 }
 
+export interface QuantityTier {
+  minQty: number;
+  discountPercent: number;
+}
+
+export function sanitizeQuantityTiersInput(raw: unknown): QuantityTier[] {
+  if (!Array.isArray(raw)) return [];
+  const map = new Map<number, number>();
+  for (const entry of raw) {
+    const minQty = Math.floor(Number((entry as any)?.minQty));
+    const discountPercent = Number(Number((entry as any)?.discountPercent).toFixed(2));
+    if (
+      Number.isInteger(minQty) &&
+      minQty >= 2 &&
+      minQty <= 500 &&
+      Number.isFinite(discountPercent) &&
+      discountPercent >= 1 &&
+      discountPercent <= 80
+    ) {
+      map.set(minQty, discountPercent);
+    }
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 3)
+    .map(([minQty, discountPercent]) => ({ minQty, discountPercent }));
+}
+
+export function parseQuantityTiersJson(rawJson: unknown): QuantityTier[] {
+  try {
+    return sanitizeQuantityTiersInput(JSON.parse(String(rawJson || '[]')));
+  } catch {
+    return [];
+  }
+}
+
 export interface CartItemInput {
   productId: number;
   quantity: number;
@@ -37,6 +73,7 @@ export interface EvaluatedCartItem {
   promoCodeId: number | null;
   appliedPromoCode: string | null;
   appliedPromoTitle: string | null;
+  discountSource: 'promo' | 'quantity_tier' | null;
   discountPercent: number;
   discountAmount: number;
   finalLineTotal: number;
@@ -95,6 +132,7 @@ export function evaluateCartPromotions(params: {
     throw new Error('Your shopping cart is empty.');
   }
 
+  const productTiersByIndex: QuantityTier[][] = [];
   const evaluatedItems: EvaluatedCartItem[] = [];
   for (const entry of rawItems) {
     const productId = Number(entry?.productId);
@@ -128,6 +166,7 @@ export function evaluateCartPromotions(params: {
     const unitPrice = Number(product.price);
     const originalLineTotal = Number((unitPrice * quantity).toFixed(2));
     const images = JSON.parse(product.images_json || '[]') as string[];
+    productTiersByIndex.push(parseQuantityTiersJson(product.quantity_tiers_json));
 
     evaluatedItems.push({
       productId: Number(product.id),
@@ -143,13 +182,13 @@ export function evaluateCartPromotions(params: {
       promoCodeId: null,
       appliedPromoCode: null,
       appliedPromoTitle: null,
+      discountSource: null,
       discountPercent: 0,
       discountAmount: 0,
       finalLineTotal: originalLineTotal,
     });
   }
 
-  const now = Date.now();
   const validatedPromos: Array<{
     id: number;
     code: string;
@@ -280,8 +319,11 @@ export function evaluateCartPromotions(params: {
     });
   }
 
-  // Assign at most ONE promotion per line item (no stacking / duplicate discount on the same product)
-  for (const item of evaluatedItems) {
+  // Assign at most ONE discount per line item (best single promo OR best qualifying quantity tier, never stacked)
+  for (let idx = 0; idx < evaluatedItems.length; idx++) {
+    const item = evaluatedItems[idx];
+    const tiers = productTiersByIndex[idx] || [];
+
     let bestPromo: (typeof validatedPromos)[number] | null = null;
     for (const vp of validatedPromos) {
       if (item.sellerId !== vp.sellerId) continue;
@@ -290,12 +332,35 @@ export function evaluateCartPromotions(params: {
         bestPromo = vp;
       }
     }
-    if (bestPromo) {
-      const discountAmount = Number(((item.originalLineTotal * bestPromo.discountPercent) / 100).toFixed(2));
+
+    let bestTier: QuantityTier | null = null;
+    for (const t of tiers) {
+      if (item.quantity >= t.minQty) {
+        if (!bestTier || t.discountPercent > bestTier.discountPercent || (t.discountPercent === bestTier.discountPercent && t.minQty > bestTier.minQty)) {
+          bestTier = t;
+        }
+      }
+    }
+
+    const promoPct = bestPromo ? bestPromo.discountPercent : 0;
+    const tierPct = bestTier ? bestTier.discountPercent : 0;
+
+    if (promoPct > 0 && promoPct >= tierPct && bestPromo) {
+      const discountAmount = Number(((item.originalLineTotal * promoPct) / 100).toFixed(2));
       item.promoCodeId = bestPromo.id;
       item.appliedPromoCode = bestPromo.code;
       item.appliedPromoTitle = bestPromo.title;
-      item.discountPercent = bestPromo.discountPercent;
+      item.discountSource = 'promo';
+      item.discountPercent = promoPct;
+      item.discountAmount = discountAmount;
+      item.finalLineTotal = Number(Math.max(0, item.originalLineTotal - discountAmount).toFixed(2));
+    } else if (tierPct > 0 && bestTier) {
+      const discountAmount = Number(((item.originalLineTotal * tierPct) / 100).toFixed(2));
+      item.promoCodeId = null;
+      item.appliedPromoCode = `BULK-${bestTier.minQty}+`;
+      item.appliedPromoTitle = `Bulk Qty Discount (${bestTier.minQty}+ units)`;
+      item.discountSource = 'quantity_tier';
+      item.discountPercent = tierPct;
       item.discountAmount = discountAmount;
       item.finalLineTotal = Number(Math.max(0, item.originalLineTotal - discountAmount).toFixed(2));
     }
@@ -307,7 +372,7 @@ export function evaluateCartPromotions(params: {
     const affected = evaluatedItems.filter((it) => it.promoCodeId === vp.id);
     if (affected.length === 0) {
       throw new Error(
-        `Promotional code "${vp.code}" could not be applied because its eligible product(s) already have an equal or higher discount applied.`
+        `Promotional code "${vp.code}" could not be applied because its eligible product(s) already receive an equal or higher discount.`
       );
     }
     appliedMap.set(vp.id, {
@@ -450,4 +515,145 @@ export function hasActivePromotionsForCart(productIds: number[], buyerId: number
   }
 
   return false;
+}
+
+export interface ActiveProductPromo {
+  id: number;
+  code: string;
+  title: string;
+  campaignType: string;
+  discountPercent: number;
+  discountedPrice: number;
+  firstTimeOnly: boolean;
+  appliesTo: 'all' | 'selected';
+  expiresAt: string;
+}
+
+export function attachActivePromosToProducts<
+  T extends { id: number; sellerId: number; price: number }
+>(products: T[]): Array<T & { activePromo: ActiveProductPromo | null }> {
+  if (!Array.isArray(products) || products.length === 0) {
+    return [];
+  }
+
+  const sellerIds = Array.from(
+    new Set(products.map((p) => Number(p.sellerId)).filter((id) => Number.isInteger(id) && id > 0))
+  );
+  if (sellerIds.length === 0) {
+    return products.map((p) => ({ ...p, activePromo: null }));
+  }
+
+  const sellerPlaceholders = sellerIds.map(() => '?').join(',');
+  const rawPromos = db
+    .prepare(
+      `SELECT pc.id, pc.code, pc.title, pc.campaign_type, pc.discount_percent, pc.applies_to,
+              pc.first_time_only, pc.starts_at, pc.expires_at, pc.manually_ended,
+              COALESCE(pc.seller_id, pc.created_by_user_id) AS promo_seller_id
+       FROM promo_codes pc
+       JOIN seller_profiles sp ON sp.user_id = COALESCE(pc.seller_id, pc.created_by_user_id)
+       JOIN users u ON u.id = COALESCE(pc.seller_id, pc.created_by_user_id)
+       WHERE COALESCE(pc.seller_id, pc.created_by_user_id) IN (${sellerPlaceholders})
+         AND pc.manually_ended = 0
+         AND pc.discount_percent > 0
+         AND sp.application_status = 'Approved'
+         AND u.account_status = 'Active'
+       ORDER BY pc.discount_percent DESC, pc.first_time_only ASC, pc.id DESC`
+    )
+    .all(...sellerIds) as Array<{
+    id: number;
+    code: string;
+    title: string;
+    campaign_type: string;
+    discount_percent: number;
+    applies_to: string;
+    first_time_only: number;
+    starts_at: string;
+    expires_at: string;
+    manually_ended: number;
+    promo_seller_id: number;
+  }>;
+
+  const activePromos = rawPromos.filter(
+    (row) =>
+      computePromotionStatus({
+        starts_at: row.starts_at,
+        expires_at: row.expires_at,
+        manually_ended: row.manually_ended,
+      }) === 'Active'
+  );
+
+  if (activePromos.length === 0) {
+    return products.map((p) => ({ ...p, activePromo: null }));
+  }
+
+  const selectedPromoIds = activePromos
+    .filter((p) => p.applies_to === 'selected')
+    .map((p) => Number(p.id));
+
+  const targetProductsByPromoId = new Map<number, Set<number>>();
+  if (selectedPromoIds.length > 0) {
+    const promoPlaceholders = selectedPromoIds.map(() => '?').join(',');
+    const targetRows = db
+      .prepare(
+        `SELECT promo_code_id, product_id
+         FROM promo_code_products
+         WHERE promo_code_id IN (${promoPlaceholders})`
+      )
+      .all(...selectedPromoIds) as Array<{ promo_code_id: number; product_id: number }>;
+
+    for (const tr of targetRows) {
+      const pid = Number(tr.promo_code_id);
+      const set = targetProductsByPromoId.get(pid) || new Set<number>();
+      set.add(Number(tr.product_id));
+      targetProductsByPromoId.set(pid, set);
+    }
+  }
+
+  const promosBySeller = new Map<number, typeof activePromos>();
+  for (const promo of activePromos) {
+    const sid = Number(promo.promo_seller_id);
+    const list = promosBySeller.get(sid) || [];
+    list.push(promo);
+    promosBySeller.set(sid, list);
+  }
+
+  return products.map((product) => {
+    const sellerPromos = promosBySeller.get(Number(product.sellerId)) || [];
+    let best: (typeof activePromos)[number] | null = null;
+
+    for (const promo of sellerPromos) {
+      if (promo.applies_to === 'selected') {
+        const targets = targetProductsByPromoId.get(Number(promo.id));
+        if (!targets || !targets.has(Number(product.id))) {
+          continue;
+        }
+      }
+      best = promo;
+      break;
+    }
+
+    if (!best) {
+      return { ...product, activePromo: null };
+    }
+
+    const discountPercent = Number(best.discount_percent);
+    const discountedPrice = Number(
+      Math.max(0, Number(product.price) * (1 - discountPercent / 100)).toFixed(2)
+    );
+
+    return {
+      ...product,
+      activePromo: {
+        id: Number(best.id),
+        code: String(best.code),
+        title: String(best.title || best.code),
+        campaignType: String(best.campaign_type || 'General Promotion'),
+        discountPercent,
+        discountedPrice,
+        firstTimeOnly: Boolean(best.first_time_only),
+        appliesTo: best.applies_to === 'selected' ? 'selected' : 'all',
+        expiresAt: best.expires_at,
+      },
+    };
+  });
 }

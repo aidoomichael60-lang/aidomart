@@ -24,6 +24,7 @@ import {
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { LiveDeliveryMap } from '../components/LiveDeliveryMap';
 
 interface BuyerOrderDetailPageProps {
   orderId: number;
@@ -89,6 +90,16 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
     setLoading(false);
     return undefined;
   }, [user?.id, user?.role, loadOrder]);
+
+  useEffect(() => {
+    if (user?.role !== 'buyer' || !order) return;
+    if (['Completed', 'Cancelled'].includes(order.orderStatus)) return;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      loadOrder(true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [user?.role, order?.id, order?.orderStatus, loadOrder]);
 
   useEffect(() => {
     if (user?.role !== 'buyer') return;
@@ -424,6 +435,29 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
         </div>
       )}
 
+      {order.orderStatus !== 'Cancelled' &&
+        order.orderStatus !== 'Completed' &&
+        !order.deliveryConfirmedAt &&
+        order.trackingStage === 'Delivered (Awaiting Buyer Confirmation)' && (
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs sm:text-sm text-emerald-950">
+              <p className="font-bold text-emerald-900">Package Marked Delivered — Please Confirm Receipt</p>
+              <p className="mt-0.5 text-emerald-800">
+                {order.sellerBusinessName} marked this order as delivered. Inspect your item and click{' '}
+                <strong>Confirm Order Received</strong> to mark it received.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={confirmingDelivery}
+              onClick={handleConfirmDelivery}
+              className="shrink-0 min-h-[40px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+            >
+              {confirmingDelivery ? 'Confirming...' : 'Confirm Order Received'}
+            </button>
+          </div>
+        )}
+
       {/* Order Header Card */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 border-b border-slate-200 pb-4">
@@ -500,7 +534,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
           </div>
         </div>
 
-        {/* 3 Status Summary Cards */}
+        {/* Status Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
             <p className="text-[11px] font-semibold text-slate-500">Order Status</p>
@@ -517,6 +551,60 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
             <p className="text-sm font-bold text-[#F97316] mt-0.5">{order.payment?.status || 'Not Paid'}</p>
           </div>
         </div>
+
+        {order.trackingStage === 'Delivered (Awaiting Buyer Confirmation)' &&
+          !order.deliveryConfirmedAt &&
+          order.orderStatus !== 'Cancelled' &&
+          order.orderStatus !== 'Completed' && (
+            <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <p className="font-semibold text-amber-950">
+                Order marked delivered — please confirm if you received it safely.
+              </p>
+              <button
+                type="button"
+                disabled={confirmingDelivery}
+                onClick={handleConfirmDelivery}
+                className="min-h-[38px] px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+              >
+                {confirmingDelivery ? 'Confirming...' : 'Confirm Order Received'}
+              </button>
+            </div>
+          )}
+
+        {order.payment?.escrowStatus && order.payment.escrowStatus !== 'Not Funded' && (
+          <div
+            className={`p-3.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              order.payment.escrowStatus === 'Released on Delivery PIN'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : order.payment.escrowStatus === 'Disputed / Frozen'
+                  ? 'bg-red-50 border-red-200 text-red-950'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold text-[#0B1F3A]">
+                  Escrow Protection: {order.payment.escrowStatus}
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  {order.payment.escrowStatus === 'Held Pending Handover PIN' &&
+                    'Your payment is recorded under buyer escrow protection until delivery is confirmed with your 6-digit Handover PIN.'}
+                  {order.payment.escrowStatus === 'Released on Delivery PIN' &&
+                    `Escrow protection completed on ${
+                      order.payment.escrowReleasedAt
+                        ? new Date(order.payment.escrowReleasedAt).toLocaleString()
+                        : 'delivery handover'
+                    }.`}
+                  {order.payment.escrowStatus === 'Disputed / Frozen' &&
+                    'Escrow is frozen while your refund or dispute claim is reviewed.'}
+                  {order.payment.escrowStatus === 'Refunded' &&
+                    'Escrow funds were returned following refund approval.'}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Main Content Grid */}
@@ -640,6 +728,28 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
               </button>
             </div>
 
+            {order.orderStatus !== 'Cancelled' && (
+              <LiveDeliveryMap
+                orderReference={order.orderReference}
+                sellerName={order.sellerBusinessName}
+                dropoffLabel={order.deliveryAddress || order.trackingLocation}
+                fulfillmentMethod={order.fulfillmentMethod}
+                orderStatus={order.orderStatus}
+                trackingStage={order.trackingStage}
+                pickupLat={order.pickupLat}
+                pickupLng={order.pickupLng}
+                dropoffLat={order.dropoffLat}
+                dropoffLng={order.dropoffLng}
+                riderTrackingActive={order.riderTrackingActive}
+                riderLat={order.riderLat}
+                riderLng={order.riderLng}
+                riderHeading={order.riderHeading}
+                riderSpeedKmh={order.riderSpeedKmh}
+                riderUpdatedAt={order.riderUpdatedAt}
+                heightClass="h-[270px] sm:h-[330px]"
+              />
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3.5">
               {order.trackingLocation && (
                 <p className="flex items-center gap-1.5">
@@ -697,7 +807,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                   </div>
                   {order.deliveryConfirmedAt ? (
                     <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold text-[11px]">
-                      Confirmed ({order.deliveryConfirmedBy === 'buyer' ? 'By Buyer' : 'Via PIN'})
+                      Order Received ({order.deliveryConfirmedBy === 'buyer' ? 'Confirmed by Buyer' : 'Verified via PIN'})
                     </span>
                   ) : null}
                 </div>
@@ -729,7 +839,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
 
                 {order.deliveryConfirmedAt ? (
                   <p className="text-emerald-700 font-medium tabular-nums">
-                    Delivery verified on {new Date(order.deliveryConfirmedAt).toLocaleString()}.
+                    Order marked received on {new Date(order.deliveryConfirmedAt).toLocaleString()}.
                   </p>
                 ) : (
                   order.orderStatus !== 'Completed' && (
@@ -741,9 +851,9 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                         type="button"
                         disabled={confirmingDelivery}
                         onClick={handleConfirmDelivery}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
                       >
-                        {confirmingDelivery ? 'Confirming...' : 'Confirm Delivery Received'}
+                        {confirmingDelivery ? 'Confirming...' : 'Confirm Order Received'}
                       </button>
                     </div>
                   )
@@ -834,6 +944,12 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                   <div className="flex justify-between gap-2">
                     <span className="text-slate-600">Payment Ref</span>
                     <span className="font-mono font-semibold break-all">{order.payment.paystackReference}</span>
+                  </div>
+                )}
+                {order.payment.escrowStatus && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-slate-600">Escrow Status</span>
+                    <span className="font-semibold text-[#0B1F3A]">{order.payment.escrowStatus}</span>
                   </div>
                 )}
                 {order.payment.paystackPaidAt && (

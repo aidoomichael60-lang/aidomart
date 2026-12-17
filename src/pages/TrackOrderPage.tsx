@@ -15,6 +15,7 @@ import type { Order, OrderTrackingEvent } from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { LiveDeliveryMap } from '../components/LiveDeliveryMap';
 
 interface TrackOrderPageProps {
   initialQuery?: URLSearchParams;
@@ -35,6 +36,16 @@ interface TrackedOrderResult {
   courierContact: string;
   deliveryConfirmedBy: string | null;
   deliveryConfirmedAt: string | null;
+  riderTrackingActive?: boolean;
+  riderLat?: number | null;
+  riderLng?: number | null;
+  riderHeading?: number | null;
+  riderSpeedKmh?: number | null;
+  riderUpdatedAt?: string | null;
+  pickupLat?: number | null;
+  pickupLng?: number | null;
+  dropoffLat?: number | null;
+  dropoffLng?: number | null;
   createdAt: string;
   updatedAt: string;
   seller: {
@@ -120,6 +131,26 @@ export function TrackOrderPage({ initialQuery, onNavigate }: TrackOrderPageProps
       setBuyerOrders([]);
     }
   }, [user?.id, user?.role]);
+
+  // Poll silently for live 3D motorbike GPS updates while order is active and tab is visible
+  useEffect(() => {
+    if (!result?.orderReference) return;
+    if (['Completed', 'Cancelled'].includes(result.orderStatus)) return;
+    const refCode = result.orderReference;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      apiRequest<{ tracking: TrackedOrderResult }>(
+        `/api/marketplace/track/${encodeURIComponent(refCode)}`
+      )
+        .then((data) => {
+          if (data?.tracking) {
+            setResult(data.tracking);
+          }
+        })
+        .catch(() => {});
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [result?.orderReference, result?.orderStatus]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,6 +280,30 @@ export function TrackOrderPage({ initialQuery, onNavigate }: TrackOrderPageProps
             </div>
           )}
 
+          {/* Live 3D Dispatch Route & Motorbike Map */}
+          {result.orderStatus !== 'Cancelled' && (
+            <LiveDeliveryMap
+              orderReference={result.orderReference}
+              sellerName={result.seller.businessName}
+              sellerCity={result.seller.locationCity}
+              dropoffLabel={result.trackingLocation || (result.fulfillmentMethod === 'Pickup' ? 'Store Pickup' : 'Delivery Zone')}
+              fulfillmentMethod={result.fulfillmentMethod}
+              orderStatus={result.orderStatus}
+              trackingStage={result.trackingStage}
+              pickupLat={result.pickupLat}
+              pickupLng={result.pickupLng}
+              dropoffLat={result.dropoffLat}
+              dropoffLng={result.dropoffLng}
+              riderTrackingActive={result.riderTrackingActive}
+              riderLat={result.riderLat}
+              riderLng={result.riderLng}
+              riderHeading={result.riderHeading}
+              riderSpeedKmh={result.riderSpeedKmh}
+              riderUpdatedAt={result.riderUpdatedAt}
+              heightClass="h-[320px] sm:h-[400px]"
+            />
+          )}
+
           {/* Latest Checkpoint Details */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs">
             <div className="space-y-1.5 min-w-0 break-words">
@@ -288,11 +343,17 @@ export function TrackOrderPage({ initialQuery, onNavigate }: TrackOrderPageProps
                   <span>Rider Contact: {result.courierContact}</span>
                 </p>
               )}
-              {result.deliveryConfirmedAt && (
+              {result.deliveryConfirmedAt ? (
                 <p className="text-emerald-700 font-semibold">
-                  Delivery Confirmed ({result.deliveryConfirmedBy === 'buyer' ? 'Verified by Buyer' : 'Verified with Buyer PIN'}) on{' '}
+                  Order Received ({result.deliveryConfirmedBy === 'buyer' ? 'Confirmed by Buyer' : 'Verified with Buyer PIN'}) on{' '}
                   <span className="tabular-nums">{new Date(result.deliveryConfirmedAt).toLocaleString()}</span>
                 </p>
+              ) : (
+                result.trackingStage === 'Delivered (Awaiting Buyer Confirmation)' && (
+                  <p className="text-amber-800 font-semibold">
+                    Marked Delivered by Seller — Awaiting buyer confirmation of receipt.
+                  </p>
+                )
               )}
               {result.trackingNote && (
                 <p className="text-slate-600 pt-1">{result.trackingNote}</p>

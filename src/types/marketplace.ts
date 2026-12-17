@@ -27,6 +27,13 @@ export type PaymentStatus =
   | 'Refund Pending'
   | 'Refunded';
 
+export type EscrowStatus =
+  | 'Not Funded'
+  | 'Held Pending Handover PIN'
+  | 'Released on Delivery PIN'
+  | 'Disputed / Frozen'
+  | 'Refunded';
+
 export type PromotionStatus =
   | 'Draft'
   | 'Pending Review'
@@ -114,6 +121,7 @@ export interface AuthUser {
   fullName: string;
   phone: string | null;
   role: UserRole;
+  isMainAdmin?: boolean;
   emailVerified: boolean;
   login2faEnabled: boolean;
   soundEnabled: boolean;
@@ -147,6 +155,8 @@ export interface SellerProfile {
   categories: string[];
   physicalAddress: string;
   locationCity: string;
+  ghanaPostGps?: string;
+  ghanaCardNumber?: string;
   deliveryPickupNotes: string;
   storefrontImage: string | null;
   businessPhotos: string[];
@@ -183,6 +193,23 @@ export interface MarketplaceCategory {
   productCount?: number;
 }
 
+export interface ActiveProductPromo {
+  id: number;
+  code: string;
+  title: string;
+  campaignType: string;
+  discountPercent: number;
+  discountedPrice: number;
+  firstTimeOnly: boolean;
+  appliesTo: 'all' | 'selected';
+  expiresAt: string;
+}
+
+export interface QuantityTier {
+  minQty: number;
+  discountPercent: number;
+}
+
 export interface Product {
   id: number;
   sellerId: number;
@@ -196,6 +223,7 @@ export interface Product {
   sizes?: string[];
   colors?: string[];
   variations: string[];
+  quantityTiers?: QuantityTier[];
   images: string[];
   published: boolean;
   moderatedReason: string | null;
@@ -204,6 +232,7 @@ export interface Product {
   duplicateOfProductId?: number | null;
   createdAt: string;
   updatedAt: string;
+  activePromo?: ActiveProductPromo | null;
   seller?: {
     id: number;
     userId: number;
@@ -217,6 +246,28 @@ export interface Product {
   };
   ratingAvg?: number | null;
   reviewCount?: number;
+}
+
+export interface SellerTrustMetrics {
+  verifiedBadge: boolean;
+  physicalInspectionConducted: boolean;
+  physicalInspectionDate: string | null;
+  paystackEnabled: boolean;
+  completedOrdersCount: number;
+  pinVerifiedOrdersCount: number;
+  deliverySuccessRate: number | null;
+  unresolvedDisputesCount: number;
+  avgRating: number | null;
+  reviewCount: number;
+  memberSince: string;
+}
+
+export interface WishlistItem extends Product {
+  wishlistId: number;
+  savedPrice: number;
+  savedAt: string;
+  priceDropAmount: number;
+  hasPriceDrop: boolean;
 }
 
 export interface CartItem {
@@ -278,6 +329,9 @@ export interface OrderPayment {
   verifiedByName: string | null;
   verifiedAt: string | null;
   sellerNotes: string | null;
+  escrowStatus?: EscrowStatus | string;
+  escrowReleasedAt?: string | null;
+  escrowReleaseTrigger?: string;
   history: PaymentHistoryEntry[];
 }
 
@@ -328,6 +382,17 @@ export interface Order {
   hasDeliveryPin?: boolean;
   deliveryConfirmedBy?: string;
   deliveryConfirmedAt?: string | null;
+  hasRiderLink?: boolean;
+  riderTrackingActive?: boolean;
+  riderLat?: number | null;
+  riderLng?: number | null;
+  riderHeading?: number | null;
+  riderSpeedKmh?: number | null;
+  riderUpdatedAt?: string | null;
+  pickupLat?: number | null;
+  pickupLng?: number | null;
+  dropoffLat?: number | null;
+  dropoffLng?: number | null;
   trackingEvents?: OrderTrackingEvent[];
   createdAt: string;
   updatedAt: string;
@@ -429,6 +494,8 @@ export interface SellerPromotion {
   startsAt: string | null;
   expiresAt: string | null;
   adminNote: string | null;
+  discountPercent?: number | null;
+  promoCode?: string | null;
   createdAt: string;
 }
 
@@ -587,4 +654,97 @@ export interface SellerAnalyticsReport {
   recentTransactions: AnalyticsRecentTransaction[];
   strategicInsights: string[];
 }
+
+export interface PublicSiteInfo {
+  marketplaceName: string;
+  liveUrl: string;
+  commissionPercent: number;
+  paystackConfigured: boolean;
+  paystackLive: boolean;
+  support: {
+    adminTitle: string;
+    contactName: string;
+    email: string;
+    phone: string;
+    whatsappDisplay: string;
+    whatsappUrl: string;
+    supportHours: string;
+    operatingRegion: string;
+    publicGatewayNotice: string;
+  };
+  stats: {
+    approvedSellers: number;
+    publishedProducts: number;
+    publicReviews: number;
+  };
+}
+
+export interface FaqEntry {
+  id: number;
+  category: 'buyer' | 'seller' | 'payment';
+  question: string;
+  answer: string;
+  sortOrder: number;
+  isPublished?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PublicFeedbackReview {
+  id: number;
+  productId: number;
+  productTitle: string;
+  productImage: string;
+  sellerUserId: number;
+  sellerBusinessName: string;
+  sellerVerified: boolean;
+  buyerDisplayName: string;
+  rating: number;
+  comment: string;
+  sellerResponse: string | null;
+  createdAt: string;
+}
+
+export interface PolicySectionItem {
+  heading: string;
+  paragraphs: string[];
+  bullets?: string[];
+}
+
+export interface PolicyDocument {
+  slug: string;
+  title: string;
+  subtitle: string;
+  lastUpdated: string;
+  isCustomized?: boolean;
+  sections: PolicySectionItem[];
+}
+
+export interface AdminContactSubmission {
+  id: number;
+  name: string;
+  email: string;
+  phone: string;
+  subject: string;
+  message: string;
+  status: 'New' | 'In Progress' | 'Resolved';
+  adminNotes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminReviewModeration {
+  id: number;
+  productId: number;
+  productTitle: string;
+  sellerBusinessName: string;
+  buyerName: string;
+  rating: number;
+  comment: string;
+  sellerResponse: string | null;
+  isPublicHidden: boolean;
+  adminModerationNote: string;
+  createdAt: string;
+}
+
 

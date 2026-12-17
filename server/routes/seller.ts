@@ -1,13 +1,20 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { db, createNotification, recordActivityLog } from '../db.ts';
 import {
+  createRateLimiter,
   escapeHtml,
+  generateRandomToken,
+  hashToken,
   isSafePublicUploadPath,
+  isSafeUploadFilename,
   parsePositiveIntId,
   safeTimingEqual,
   sanitizeText,
 } from '../security.ts';
+import { resolveOrderCoordinatesAsync } from '../geo.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import {
   getAppBaseUrl,
@@ -35,10 +42,20 @@ import {
   getModerationSettings,
   scanProhibitedContent,
 } from '../productModeration.ts';
+import {
+  parseQuantityTiersJson,
+  sanitizeQuantityTiersInput,
+} from '../promoEngine.ts';
 
 export const sellerRouter = Router();
 
 sellerRouter.use(requireAuth, requireRole('seller'));
+
+const riderLinkLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 40,
+  prefix: 'seller_rider_link',
+});
 
 function getSellerProfileRow(userId: number) {
   return db
@@ -63,6 +80,8 @@ function formatSellerProfile(profile: Record<string, any>) {
     categories: JSON.parse(profile.categories_json || '[]'),
     physicalAddress: profile.physical_address,
     locationCity: profile.location_city,
+    ghanaPostGps: profile.ghana_post_gps || '',
+    ghanaCardNumber: profile.ghana_card_number || '',
     deliveryPickupNotes: profile.delivery_pickup_notes,
     storefrontImage: profile.storefront_image,
     businessPhotos: JSON.parse(profile.business_photos_json || '[]'),
@@ -846,6 +865,14 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
   const description = sanitizeText(req.body?.description, 1200);
   const physicalAddress = sanitizeText(req.body?.physicalAddress, 250);
   const locationCity = sanitizeText(req.body?.locationCity, 100);
+  const ghanaPostGps =
+    req.body?.ghanaPostGps !== undefined
+      ? sanitizeText(req.body.ghanaPostGps, 40).toUpperCase()
+      : profile.ghana_post_gps || '';
+  const ghanaCardNumber =
+    req.body?.ghanaCardNumber !== undefined
+      ? sanitizeText(req.body.ghanaCardNumber, 40).toUpperCase()
+      : profile.ghana_card_number || '';
   const deliveryPickupNotes = sanitizeText(req.body?.deliveryPickupNotes, 500);
   const categories = Array.isArray(req.body?.categories)
     ? req.body.categories.map((c: unknown) => sanitizeText(c, 60)).filter(Boolean)
@@ -895,6 +922,7 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
       `UPDATE seller_profiles
        SET legal_name = ?, business_name = ?, phone = ?, description = ?,
            categories_json = ?, physical_address = ?, location_city = ?,
+           ghana_post_gps = ?, ghana_card_number = ?,
            delivery_pickup_notes = ?, application_status = ?,
            agreement_accepted = ?, agreement_version = ?, agreement_accepted_at = ?, agreement_accepted_ip = ?,
            updated_at = datetime('now')
@@ -907,6 +935,8 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
       JSON.stringify(categories),
       physicalAddress,
       locationCity,
+      ghanaPostGps,
+      ghanaCardNumber,
       deliveryPickupNotes,
       newStatus,
       nextAgreementAccepted,
@@ -967,7 +997,7 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
         userId: admin.id,
         title: 'Seller Application Submitted for Review',
         message: `${businessName} (${legalName}) submitted their seller application for approval.`,
-        link: '/admin?tab=sellers',
+        link: '/myaidoo?tab=sellers',
         type: 'seller_application',
       });
     }
@@ -997,7 +1027,7 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
         </div>
       `,
       ctaLabel: 'Review & Approve Seller',
-      ctaUrl: `${baseUrl}/admin?tab=sellers`,
+      ctaUrl: `${baseUrl}/myaidoo?tab=sellers`,
     });
   }
 
@@ -1013,7 +1043,7 @@ sellerRouter.put('/application', async (req: Request, res: Response) => {
 
 sellerRouter.post(
   '/application/documents',
-  maybeMultipart(privateDocUpload.array('documents', 6)),
+  maybeMultipart(privateDocUpload.array('documents', 6), 'document'),
   (req: Request, res: Response) => {
     const sellerId = req.authUser!.id;
     const profile = getSellerProfileRow(sellerId);
@@ -1039,7 +1069,15 @@ sellerRouter.post(
       return res.status(400).json({ error: 'Please select at least one valid JPG, PNG, WebP, or PDF file.' });
     }
 
-    const docType = sanitizeText(req.body?.docType, 60) || 'supporting_document';
+    const allowedDocTypes = new Set([
+      'ghana_card_front',
+      'ghana_card_back',
+      'business_registration',
+      'proof_of_address',
+      'supporting_document',
+    ]);
+    const rawDocType = sanitizeText(req.body?.docType, 60).toLowerCase();
+    const docType = allowedDocTypes.has(rawDocType) ? rawDocType : 'supporting_document';
     const insertDoc = db.prepare(
       `INSERT INTO seller_documents (seller_profile_id, original_name, stored_path, mime_type, size_bytes, doc_type)
        VALUES (?, ?, ?, ?, ?, ?)`
@@ -1059,7 +1097,7 @@ sellerRouter.post(
       profile.application_status,
       profile.verified_badge,
       profile.physical_inspection_conducted,
-      `Uploaded ${savedList.length} verification document(s): ${savedList.map((f) => f.originalName).join(', ').slice(0, 200)}`
+      `Uploaded ${savedList.length} (${docType}) document(s): ${savedList.map((f) => f.originalName).join(', ').slice(0, 200)}`
     );
 
     recordActivityLog({
@@ -1067,14 +1105,52 @@ sellerRouter.post(
       actorEmail: profile.email,
       actorRole: 'seller',
       eventType: 'seller_docs_uploaded',
-      summary: `${profile.business_name} uploaded ${savedList.length} verification document(s)`,
+      summary: `${profile.business_name} uploaded ${savedList.length} verification document(s) [${docType}]`,
     });
 
     return res.status(201).json({
-      message: `${savedList.length} verification document(s) uploaded for administrator review.`,
+      message: `${savedList.length} verification document(s) uploaded confidentially for administrator review.`,
     });
   }
 );
+
+sellerRouter.delete('/application/documents/:docId', (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const profile = getSellerProfileRow(sellerId);
+  if (!profile) return res.status(404).json({ error: 'Seller profile not found.' });
+
+  const docId = parsePositiveIntId(req.params.docId);
+  if (!docId) return res.status(400).json({ error: 'Invalid document ID.' });
+
+  const doc = db
+    .prepare(`SELECT id, stored_path FROM seller_documents WHERE id = ? AND seller_profile_id = ?`)
+    .get(docId, profile.id) as { id: number; stored_path: string } | undefined;
+  if (!doc) {
+    return res.status(404).json({ error: 'Document not found.' });
+  }
+
+  const del = db
+    .prepare(`DELETE FROM seller_documents WHERE id = ? AND seller_profile_id = ?`)
+    .run(docId, profile.id);
+  if (del.changes === 0) {
+    return res.status(404).json({ error: 'Document not found.' });
+  }
+
+  const safeName = path.basename(doc.stored_path || '');
+  if (isSafeUploadFilename(safeName)) {
+    const baseDir = path.resolve(PRIVATE_UPLOAD_DIR);
+    const fullPath = path.resolve(baseDir, safeName);
+    if (fullPath.startsWith(baseDir + path.sep) && fs.existsSync(fullPath)) {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch {
+        // ignore disk unlink race
+      }
+    }
+  }
+
+  return res.json({ message: 'Verification document removed.' });
+});
 
 sellerRouter.post(
   '/profile/photos',
@@ -1218,6 +1294,14 @@ sellerRouter.put('/profile', (req: Request, res: Response) => {
       : profile.physical_address;
   const locationCity =
     req.body?.locationCity !== undefined ? sanitizeText(req.body.locationCity, 100) : profile.location_city;
+  const ghanaPostGps =
+    req.body?.ghanaPostGps !== undefined
+      ? sanitizeText(req.body.ghanaPostGps, 40).toUpperCase()
+      : profile.ghana_post_gps || '';
+  const ghanaCardNumber =
+    req.body?.ghanaCardNumber !== undefined
+      ? sanitizeText(req.body.ghanaCardNumber, 40).toUpperCase()
+      : profile.ghana_card_number || '';
   const deliveryPickupNotes =
     req.body?.deliveryPickupNotes !== undefined
       ? sanitizeText(req.body.deliveryPickupNotes, 500)
@@ -1237,7 +1321,8 @@ sellerRouter.put('/profile', (req: Request, res: Response) => {
     db.prepare(
       `UPDATE seller_profiles
        SET legal_name = ?, business_name = ?, description = ?, phone = ?, physical_address = ?,
-           location_city = ?, delivery_pickup_notes = ?, categories_json = ?, updated_at = datetime('now')
+           location_city = ?, ghana_post_gps = ?, ghana_card_number = ?,
+           delivery_pickup_notes = ?, categories_json = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(
       legalName || profile.legal_name,
@@ -1246,6 +1331,8 @@ sellerRouter.put('/profile', (req: Request, res: Response) => {
       phone,
       physicalAddress,
       locationCity,
+      ghanaPostGps,
+      ghanaCardNumber,
       deliveryPickupNotes,
       JSON.stringify(categories),
       profile.id
@@ -1557,6 +1644,7 @@ sellerRouter.get('/products', (req: Request, res: Response) => {
       sizes: JSON.parse(r.sizes_json || '[]'),
       colors: JSON.parse(r.colors_json || '[]'),
       variations: JSON.parse(r.variations_json || '[]'),
+      quantityTiers: parseQuantityTiersJson(r.quantity_tiers_json),
       images: JSON.parse(r.images_json || '[]'),
       published: Boolean(r.published),
       moderatedReason: r.moderated_reason,
@@ -1627,6 +1715,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
   const variations = Array.isArray(req.body?.variations)
     ? req.body.variations.map((v: unknown) => sanitizeText(v, 60)).filter(Boolean)
     : [];
+  const quantityTiers = sanitizeQuantityTiersInput(req.body?.quantityTiers);
   const images = Array.isArray(req.body?.images)
     ? req.body.images
         .map((img: unknown) => sanitizeText(img, 300))
@@ -1710,10 +1799,10 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
     .prepare(
       `INSERT INTO products (
          seller_id, category_id, title, description, price, stock,
-         sizes_json, colors_json, variations_json, images_json, published,
+         sizes_json, colors_json, variations_json, quantity_tiers_json, images_json, published,
          moderated_reason, moderation_status, prohibited_flags_json
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       sellerId,
@@ -1725,6 +1814,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
       JSON.stringify(sizes),
       JSON.stringify(colors),
       JSON.stringify(variations),
+      JSON.stringify(quantityTiers),
       JSON.stringify(images),
       published,
       moderatedReason,
@@ -1741,7 +1831,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
         userId: adm.id,
         title: 'Flagged Product Needs Review',
         message: `${profile.business_name} submitted "${title}" which matched prohibited keywords (${prohibitedMatches.join(', ')}).`,
-        link: '/admin?tab=products',
+        link: '/myaidoo?tab=products',
         type: 'product_moderation',
       });
     }
@@ -1751,7 +1841,7 @@ sellerRouter.post('/products', (req: Request, res: Response) => {
       headline: 'Prohibited Keyword Match Detected',
       bodyHtml: `<p>Seller <strong>${escapeHtml(profile.business_name)}</strong> submitted product <strong>${escapeHtml(title)}</strong> (#${newProductId}), which matched prohibited terms: <strong>${escapeHtml(prohibitedMatches.join(', '))}</strong>.</p><p>The listing has been automatically hidden from shoppers pending your review.</p>`,
       ctaLabel: 'Review in Admin Dashboard',
-      ctaUrl: `${getAppBaseUrl(req)}/admin?tab=products`,
+      ctaUrl: `${getAppBaseUrl(req)}/myaidoo?tab=products`,
     });
     return res.status(201).json({
       message: 'Product saved and automatically held for Administrator compliance review before appearing to shoppers.',
@@ -1807,6 +1897,10 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   const variations = Array.isArray(req.body?.variations)
     ? req.body.variations.map((v: unknown) => sanitizeText(v, 60)).filter(Boolean)
     : JSON.parse(existing.variations_json || '[]');
+  const quantityTiers =
+    req.body?.quantityTiers !== undefined
+      ? sanitizeQuantityTiersInput(req.body.quantityTiers)
+      : parseQuantityTiersJson(existing.quantity_tiers_json);
   const images = Array.isArray(req.body?.images)
     ? req.body.images
         .map((img: unknown) => sanitizeText(img, 300))
@@ -1879,7 +1973,7 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
   db.prepare(
     `UPDATE products
      SET category_id = ?, title = ?, description = ?, price = ?, stock = ?,
-         sizes_json = ?, colors_json = ?, variations_json = ?, images_json = ?, published = ?,
+         sizes_json = ?, colors_json = ?, variations_json = ?, quantity_tiers_json = ?, images_json = ?, published = ?,
          moderated_reason = ?, moderation_status = ?, prohibited_flags_json = ?,
          updated_at = datetime('now')
      WHERE id = ? AND seller_id = ?`
@@ -1892,6 +1986,7 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
     JSON.stringify(sizes),
     JSON.stringify(colors),
     JSON.stringify(variations),
+    JSON.stringify(quantityTiers),
     JSON.stringify(images),
     published,
     moderatedReason,
@@ -1907,6 +2002,23 @@ sellerRouter.put('/products/:id', (req: Request, res: Response) => {
       moderationStatus,
       moderatedReason,
     });
+  }
+
+  const normalizedPrice = Number(price.toFixed(2));
+  const previousPrice = Number(existing.price);
+  if (published === 1 && !moderatedReason && normalizedPrice < previousPrice) {
+    const watchers = db
+      .prepare(`SELECT buyer_id FROM wishlist_items WHERE product_id = ?`)
+      .all(productId) as Array<{ buyer_id: number }>;
+    for (const w of watchers) {
+      createNotification({
+        userId: w.buyer_id,
+        title: `Price Drop Alert: ${title}`,
+        message: `"${title}" dropped from GHS ${previousPrice.toFixed(2)} to GHS ${normalizedPrice.toFixed(2)}!`,
+        link: `/product/${productId}`,
+        type: 'price_drop',
+      });
+    }
   }
 
   return res.json({ message: 'Product updated.' });
@@ -2041,6 +2153,19 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
       hasDeliveryPin: Boolean(r.delivery_pin),
       deliveryConfirmedBy: r.delivery_confirmed_by || '',
       deliveryConfirmedAt: r.delivery_confirmed_at || null,
+      hasRiderLink: Boolean(r.rider_token_hash),
+      riderTrackingActive: Boolean(r.rider_tracking_active),
+      riderLat: r.rider_lat !== null && r.rider_lat !== undefined ? Number(r.rider_lat) : null,
+      riderLng: r.rider_lng !== null && r.rider_lng !== undefined ? Number(r.rider_lng) : null,
+      riderHeading:
+        r.rider_heading !== null && r.rider_heading !== undefined ? Number(r.rider_heading) : null,
+      riderSpeedKmh:
+        r.rider_speed_kmh !== null && r.rider_speed_kmh !== undefined ? Number(r.rider_speed_kmh) : null,
+      riderUpdatedAt: r.rider_updated_at || null,
+      pickupLat: r.pickup_lat !== null && r.pickup_lat !== undefined ? Number(r.pickup_lat) : null,
+      pickupLng: r.pickup_lng !== null && r.pickup_lng !== undefined ? Number(r.pickup_lng) : null,
+      dropoffLat: r.dropoff_lat !== null && r.dropoff_lat !== undefined ? Number(r.dropoff_lat) : null,
+      dropoffLng: r.dropoff_lng !== null && r.dropoff_lng !== undefined ? Number(r.dropoff_lng) : null,
       trackingEvents,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -2070,6 +2195,9 @@ sellerRouter.get('/orders', (req: Request, res: Response) => {
             verifiedByName: payment.verified_by_name,
             verifiedAt: payment.verified_at,
             sellerNotes: payment.seller_notes,
+            escrowStatus: payment.escrow_status || 'Not Funded',
+            escrowReleasedAt: payment.escrow_released_at || null,
+            escrowReleaseTrigger: payment.escrow_release_trigger || '',
             history,
           }
         : null,
@@ -2211,11 +2339,14 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
       }
     }
 
+    const shouldStopRider = nextStatus === 'Completed' || nextStatus === 'Cancelled';
     db.prepare(
       `UPDATE orders
        SET order_status = ?, tracking_stage = ?, tracking_location = ?,
            courier_name = ?, waybill_number = ?, delivery_pin = ?,
            delivery_confirmed_by = ?, delivery_confirmed_at = ?,
+           rider_tracking_active = CASE WHEN ? = 1 THEN 0 ELSE rider_tracking_active END,
+           rider_token_hash = CASE WHEN ? = 1 THEN '' ELSE rider_token_hash END,
            updated_at = datetime('now')
        WHERE id = ?`
     ).run(
@@ -2227,6 +2358,8 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
       deliveryPin,
       deliveryConfirmedBy,
       deliveryConfirmedAt,
+      shouldStopRider ? 1 : 0,
+      shouldStopRider ? 1 : 0,
       orderId
     );
 
@@ -2244,6 +2377,33 @@ sellerRouter.patch('/orders/:id/status', async (req: Request, res: Response) => 
       finalWaybill,
       sellerId
     );
+
+    if (nextStatus === 'Completed') {
+      const payRow = db
+        .prepare(`SELECT id, status, gateway_verified, escrow_status FROM payments WHERE order_id = ?`)
+        .get(orderId) as
+        | { id: number; status: string; gateway_verified: number; escrow_status: string }
+        | undefined;
+      if (
+        payRow &&
+        (payRow.gateway_verified === 1 || payRow.status === 'Payment Confirmed') &&
+        !['Disputed / Frozen', 'Refunded'].includes(payRow.escrow_status)
+      ) {
+        const trigger = deliveryConfirmedBy === 'buyer' ? 'buyer' : 'seller_pin';
+        db.prepare(
+          `UPDATE payments
+           SET escrow_status = 'Released on Delivery PIN',
+               escrow_released_at = datetime('now'),
+               escrow_release_trigger = ?,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(trigger, payRow.id);
+        db.prepare(
+          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+           VALUES (?, 'Escrow Released on Delivery Handover', ?, ?, 'Escrow released upon delivery completion / 6-digit Handover PIN verification.')`
+        ).run(payRow.id, payRow.status, sellerId);
+      }
+    }
   })();
 
   createNotification({
@@ -2365,12 +2525,16 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
 
   const deliveryPin = order.delivery_pin || generateDeliveryPin();
 
+  const shouldStopRider = nextOrderStatus === 'Completed' || nextOrderStatus === 'Cancelled';
+
   db.transaction(() => {
     db.prepare(
       `UPDATE orders
        SET order_status = ?, tracking_stage = ?, tracking_location = ?, tracking_note = ?,
            estimated_delivery = ?, courier_contact = ?, courier_name = ?, waybill_number = ?,
            delivery_pin = ?, delivery_confirmed_by = ?, delivery_confirmed_at = ?,
+           rider_tracking_active = CASE WHEN ? = 1 THEN 0 ELSE rider_tracking_active END,
+           rider_token_hash = CASE WHEN ? = 1 THEN '' ELSE rider_token_hash END,
            updated_at = datetime('now')
        WHERE id = ?`
     ).run(
@@ -2385,6 +2549,8 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
       deliveryPin,
       deliveryConfirmedBy,
       deliveryConfirmedAt,
+      shouldStopRider ? 1 : 0,
+      shouldStopRider ? 1 : 0,
       orderId
     );
 
@@ -2400,28 +2566,70 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
       finalWaybill,
       sellerId
     );
+
+    if (nextOrderStatus === 'Completed') {
+      const payRow = db
+        .prepare(`SELECT id, status, gateway_verified, escrow_status FROM payments WHERE order_id = ?`)
+        .get(orderId) as
+        | { id: number; status: string; gateway_verified: number; escrow_status: string }
+        | undefined;
+      if (
+        payRow &&
+        (payRow.gateway_verified === 1 || payRow.status === 'Payment Confirmed') &&
+        !['Disputed / Frozen', 'Refunded'].includes(payRow.escrow_status)
+      ) {
+        const trigger = deliveryConfirmedBy === 'buyer' ? 'buyer' : 'seller_pin';
+        db.prepare(
+          `UPDATE payments
+           SET escrow_status = 'Released on Delivery PIN',
+               escrow_released_at = datetime('now'),
+               escrow_release_trigger = ?,
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(trigger, payRow.id);
+        db.prepare(
+          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+           VALUES (?, 'Escrow Released on Delivery Handover', ?, ?, 'Escrow released upon delivery tracking completion / 6-digit PIN verification.')`
+        ).run(payRow.id, payRow.status, sellerId);
+      }
+    }
   })();
 
+  const isAwaitingBuyerConfirm = trackingStage === 'Delivered (Awaiting Buyer Confirmation)';
   createNotification({
     userId: order.buyer_id,
-    title: `Tracking Update: ${order.order_reference}`,
-    message: `${order.business_name}: ${trackingStage}${trackingLocation ? ` (${trackingLocation})` : ''}${
-      finalWaybill ? ` · Waybill ${finalWaybill}` : ''
-    }`,
-    link: `/track-order?code=${order.order_reference}`,
-    type: 'tracking_update',
+    title: isAwaitingBuyerConfirm
+      ? `Confirm Order ${order.order_reference} Received`
+      : `Tracking Update: ${order.order_reference}`,
+    message: isAwaitingBuyerConfirm
+      ? `${order.business_name} marked order ${order.order_reference} delivered. Tap to confirm if received safely.`
+      : `${order.business_name}: ${trackingStage}${trackingLocation ? ` (${trackingLocation})` : ''}${
+          finalWaybill ? ` · Waybill ${finalWaybill}` : ''
+        }`,
+    link: isAwaitingBuyerConfirm
+      ? `/buyer-dashboard/orders/${orderId}`
+      : `/track-order?code=${order.order_reference}`,
+    type: isAwaitingBuyerConfirm ? 'order_update' : 'tracking_update',
   });
 
   const baseUrl = getAppBaseUrl(req);
   await sendTransactionalEmail({
     toEmail: order.buyer_email,
     toName: order.buyer_name,
-    subject: `Tracking Update for Order ${order.order_reference}: ${trackingStage}`,
+    subject: isAwaitingBuyerConfirm
+      ? `Confirm Receipt for Order ${order.order_reference}`
+      : `Tracking Update for Order ${order.order_reference}: ${trackingStage}`,
     eventType: 'buyer_tracking_update',
-    headline: `Order Tracking Update: ${order.order_reference}`,
+    headline: isAwaitingBuyerConfirm
+      ? `Order Delivered: ${order.order_reference}`
+      : `Order Tracking Update: ${order.order_reference}`,
     bodyHtml: `
       <p>Hello ${escapeHtml(order.buyer_name)},</p>
-      <p><strong>${escapeHtml(order.business_name)}</strong> posted a tracking update for your order <strong>${escapeHtml(order.order_reference)}</strong>:</p>
+      <p>${
+        isAwaitingBuyerConfirm
+          ? `<strong>${escapeHtml(order.business_name)}</strong> marked your order <strong>${escapeHtml(order.order_reference)}</strong> delivered. Please confirm receipt if you received it safely.`
+          : `<strong>${escapeHtml(order.business_name)}</strong> posted a tracking update for your order <strong>${escapeHtml(order.order_reference)}</strong>:`
+      }</p>
       <div style="margin:16px 0;padding:14px 16px;background:#F8FAFC;border:1px solid #CBD5E1;border-radius:8px;">
         <p style="margin:0 0 6px 0;"><strong>Stage:</strong> ${escapeHtml(trackingStage)}</p>
         ${finalCourierName ? `<p style="margin:0 0 6px 0;"><strong>Courier:</strong> ${escapeHtml(finalCourierName)}</p>` : ''}
@@ -2432,12 +2640,103 @@ sellerRouter.post('/orders/:id/tracking', async (req: Request, res: Response) =>
         ${trackingNote ? `<p style="margin:0;"><strong>Note:</strong> ${escapeHtml(trackingNote)}</p>` : ''}
       </div>
     `,
-    ctaLabel: 'Track Order Progress',
-    ctaUrl: `${baseUrl}/track-order?code=${encodeURIComponent(order.order_reference)}`,
+    ctaLabel: isAwaitingBuyerConfirm ? 'Confirm Order Received' : 'Track Order Progress',
+    ctaUrl: isAwaitingBuyerConfirm
+      ? `${baseUrl}/buyer-dashboard/orders/${orderId}`
+      : `${baseUrl}/track-order?code=${encodeURIComponent(order.order_reference)}`,
   });
 
   return res.json({
     message: `Tracking updated to "${trackingStage}". Buyer has been notified.`,
+  });
+});
+
+sellerRouter.post('/orders/:id/rider-link', riderLinkLimiter, async (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
+
+  const order = db
+    .prepare(
+      `SELECT o.*, sp.business_name, sp.location_city, sp.physical_address
+       FROM orders o
+       JOIN seller_profiles sp ON sp.user_id = o.seller_id
+       WHERE o.id = ? AND o.seller_id = ?`
+    )
+    .get(orderId, sellerId) as Record<string, any> | undefined;
+
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+  if (order.order_status === 'Completed' || order.order_status === 'Cancelled') {
+    return res.status(400).json({
+      error: `Cannot create a live rider link for a ${order.order_status.toLowerCase()} order.`,
+    });
+  }
+
+  const rawToken = generateRandomToken(24);
+  const tokenHash = hashToken(rawToken);
+  const coords = await resolveOrderCoordinatesAsync(
+    order.location_city || order.physical_address || '',
+    order.fulfillment_method === 'Pickup'
+      ? order.location_city || order.physical_address || ''
+      : order.delivery_address || order.tracking_location || ''
+  );
+
+  const nextPickupLat = order.pickup_lat ?? coords.pickupLat;
+  const nextPickupLng = order.pickup_lng ?? coords.pickupLng;
+  const nextDropoffLat = order.dropoff_lat ?? coords.dropoffLat;
+  const nextDropoffLng = order.dropoff_lng ?? coords.dropoffLng;
+
+  db.prepare(
+    `UPDATE orders
+     SET rider_token_hash = ?,
+         pickup_lat = ?,
+         pickup_lng = ?,
+         dropoff_lat = ?,
+         dropoff_lng = ?,
+         updated_at = datetime('now')
+     WHERE id = ? AND seller_id = ?`
+  ).run(tokenHash, nextPickupLat, nextPickupLng, nextDropoffLat, nextDropoffLng, orderId, sellerId);
+
+  const riderTripUrl = `${getAppBaseUrl(req)}/rider-track?token=${encodeURIComponent(rawToken)}`;
+
+  return res.json({
+    riderTripUrl,
+    hasRiderLink: true,
+    pickupLat: nextPickupLat,
+    pickupLng: nextPickupLng,
+    dropoffLat: nextDropoffLat,
+    dropoffLng: nextDropoffLng,
+    message:
+      'Live Rider GPS link generated. Send it to your dispatch rider (or open it on the delivery phone) to stream live 3D motorbike tracking.',
+  });
+});
+
+sellerRouter.delete('/orders/:id/rider-link', (req: Request, res: Response) => {
+  const sellerId = req.authUser!.id;
+  const orderId = parsePositiveIntId(req.params.id);
+  if (!orderId) {
+    return res.status(400).json({ error: 'Invalid order ID.' });
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE orders
+       SET rider_token_hash = '', rider_tracking_active = 0, updated_at = datetime('now')
+       WHERE id = ? AND seller_id = ?`
+    )
+    .run(orderId, sellerId);
+
+  if (upd.changes === 0) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  return res.json({
+    ok: true,
+    message: 'Live Rider GPS link revoked and live location sharing stopped.',
   });
 });
 
@@ -2525,6 +2824,11 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
     db.prepare(
       `UPDATE payments
        SET status = ?, amount_confirmed = ?, platform_fee_percent = ?, platform_fee_amount = ?, seller_payout_amount = ?,
+           escrow_status = CASE
+             WHEN ? = 'confirm' AND escrow_status NOT IN ('Disputed / Frozen', 'Refunded') THEN
+               CASE WHEN (SELECT order_status FROM orders WHERE id = payments.order_id) = 'Completed' THEN 'Released on Delivery PIN' ELSE 'Held Pending Handover PIN' END
+             ELSE escrow_status
+           END,
            verified_by_id = ?, verified_at = datetime('now'),
            seller_notes = ?, updated_at = datetime('now')
        WHERE id = ?`
@@ -2534,6 +2838,7 @@ sellerRouter.post('/payments/:orderId/verify', async (req: Request, res: Respons
       PLATFORM_FEE_PERCENT,
       platformFeeAmount,
       sellerPayoutAmount,
+      decision,
       seller.id,
       sellerNotes || row.seller_notes || null,
       row.id
@@ -2759,6 +3064,9 @@ sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Respon
         `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
          VALUES (?, 'Disputed', ?, 'seller', ?)`
       ).run(refundId, seller.id, note);
+      db.prepare(
+        `UPDATE payments SET escrow_status = 'Disputed / Frozen', updated_at = datetime('now') WHERE id = ?`
+      ).run(row.payment_id);
       createNotification({
         userId: row.buyer_id,
         title: `Refund Disputed — Escalated to Admin: ${row.order_reference}`,
@@ -2772,7 +3080,7 @@ sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Respon
           userId: adm.id,
           title: `Refund Dispute Requires Review: ${row.order_reference}`,
           message: `${row.business_name} disputed a GHS ${Number(row.amount_requested).toFixed(2)} refund (${row.reason_category}).`,
-          link: `/admin?tab=refunds`,
+          link: `/myaidoo?tab=refunds`,
           type: 'refund_disputed',
         });
       }
@@ -2799,7 +3107,7 @@ sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Respon
            <strong>Seller Dispute Note:</strong> ${escapeHtml(note)}</p>
       `,
       ctaLabel: 'Review Dispute in Admin Dashboard',
-      ctaUrl: `${baseUrl}/admin?tab=refunds`,
+      ctaUrl: `${baseUrl}/myaidoo?tab=refunds`,
     }).catch(() => {});
 
     return res.json({
@@ -2861,9 +3169,11 @@ sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Respon
 
         db.prepare(
           `UPDATE payments
-           SET status = ?, paystack_refund_id = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
+           SET status = ?,
+               escrow_status = CASE WHEN ? = 'Refunded' THEN 'Refunded' ELSE 'Disputed / Frozen' END,
+               paystack_refund_id = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
            WHERE id = ?`
-        ).run(nextPaymentStatus, String(psRefund.id || ''), seller.id, row.payment_id);
+        ).run(nextPaymentStatus, nextPaymentStatus, String(psRefund.id || ''), seller.id, row.payment_id);
 
         db.prepare(
           `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -2949,8 +3259,12 @@ sellerRouter.post('/refunds/:refundId/respond', async (req: Request, res: Respon
     );
 
     db.prepare(
-      `UPDATE payments SET status = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
-    ).run(nextPayStatus, seller.id, row.payment_id);
+      `UPDATE payments
+       SET status = ?,
+           escrow_status = CASE WHEN ? = 'Refunded' THEN 'Refunded' ELSE 'Disputed / Frozen' END,
+           verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(nextPayStatus, nextPayStatus, seller.id, row.payment_id);
 
     db.prepare(
       `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)

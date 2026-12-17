@@ -145,6 +145,7 @@ export function confirmPaystackPaymentInDb(params: {
            platform_fee_amount = ?,
            seller_payout_amount = ?,
            status = ?,
+           escrow_status = 'Held Pending Handover PIN',
            seller_notes = ?,
            updated_at = datetime('now')
        WHERE id = ?`
@@ -671,9 +672,9 @@ paymentsRouter.post('/paystack/webhook', async (req: Request, res: Response) => 
                 `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
                  VALUES (?, 'Refunded', NULL, 'system', ?)`
               ).run(refundReq.id, `Online refund processed (Refund ID: ${refundId || 'N/A'}).`);
-              db.prepare(`UPDATE payments SET status = 'Refunded', updated_at = datetime('now') WHERE id = ?`).run(
-                refundReq.pay_id
-              );
+              db.prepare(
+                `UPDATE payments SET status = 'Refunded', escrow_status = 'Refunded', updated_at = datetime('now') WHERE id = ?`
+              ).run(refundReq.pay_id);
               db.prepare(
                 `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
                  VALUES (?, 'Online Refund Processed', 'Refunded', ?, 'Confirmed automatically by payment gateway.')`

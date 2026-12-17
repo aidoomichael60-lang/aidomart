@@ -5,6 +5,7 @@ import {
   BarChart3,
   CheckCircle2,
   FileText,
+  KeyRound,
   Lock,
   Mail,
   Megaphone,
@@ -15,14 +16,24 @@ import {
   Search,
   ShieldCheck,
   ShoppingBag,
+  UserPlus,
+  UserX,
   Users,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { configureAnalytics } from '../lib/analytics';
 import { useAuth } from '../context/AuthContext';
-import type { AuthUser, RefundRequest } from '../types/marketplace';
+import type {
+  AdminContactSubmission,
+  AdminReviewModeration,
+  AuthUser,
+  FaqEntry,
+  PolicyDocument,
+  RefundRequest,
+} from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
+import { AdminContentManager } from '../components/AdminContentManager';
 import { getFirstName, useLoginGreeting } from '../utils/greeting';
 
 type AdminTab =
@@ -33,7 +44,8 @@ type AdminTab =
   | 'promotions'
   | 'orders'
   | 'refunds'
-  | 'complaints';
+  | 'complaints'
+  | 'content';
 
 type SellerFilter = 'all' | 'needs_review' | 'approved' | 'other';
 
@@ -50,6 +62,7 @@ const VALID_TABS: AdminTab[] = [
   'orders',
   'refunds',
   'complaints',
+  'content',
 ];
 
 function getStatusBadgeClasses(status: string): string {
@@ -86,6 +99,21 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   const [ordersList, setOrdersList] = useState<any[]>([]);
   const [complaintsList, setComplaintsList] = useState<any[]>([]);
   const [refundsList, setRefundsList] = useState<RefundRequest[]>([]);
+  const [cmsContent, setCmsContent] = useState<{
+    faqs: FaqEntry[];
+    contactSubmissions: AdminContactSubmission[];
+    reviewsModeration: AdminReviewModeration[];
+    policies: PolicyDocument[];
+    siteInfo: {
+      contactName: string;
+      email: string;
+      phone: string;
+      whatsappDisplay: string;
+      supportHours: string;
+      operatingRegion: string;
+      publicGatewayNotice: string;
+    };
+  } | null>(null);
   const [adminRefundNotes, setAdminRefundNotes] = useState<Record<number, string>>({});
   const [adminManualRefs, setAdminManualRefs] = useState<Record<number, string>>({});
   const [busyAdminRefundId, setBusyAdminRefundId] = useState<number | null>(null);
@@ -116,6 +144,27 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   const [productReasonInputs, setProductReasonInputs] = useState<Record<number, string>>({});
   const [busyProductId, setBusyProductId] = useState<number | null>(null);
   const [confirmDeleteProductId, setConfirmDeleteProductId] = useState<number | null>(null);
+
+  // Main Administrator team management state
+  const [createAdminForm, setCreateAdminForm] = useState({
+    fullName: '',
+    email: '',
+    phone: '',
+    password: '',
+  });
+  const [creatingAdmin, setCreatingAdmin] = useState(false);
+  const [resetPwAdminId, setResetPwAdminId] = useState<number | null>(null);
+  const [resetPwValue, setResetPwValue] = useState('');
+  const [resettingAdminPw, setResettingAdminPw] = useState(false);
+  const [busyAdminId, setBusyAdminId] = useState<number | null>(null);
+  const [confirmRevokeAdminId, setConfirmRevokeAdminId] = useState<number | null>(null);
+  const [mainAdminHasPassword, setMainAdminHasPassword] = useState(true);
+  const [mainPwForm, setMainPwForm] = useState({
+    currentPassword: '',
+    newPassword: '',
+    confirmPassword: '',
+  });
+  const [savingMainPw, setSavingMainPw] = useState(false);
 
   // Seller review state per profileId
   const [reviewForms, setReviewForms] = useState<
@@ -153,19 +202,40 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     setLoadingData(true);
     try {
       const qs = orderSearch.trim() ? `?ref=${encodeURIComponent(orderSearch.trim())}` : '';
-      const boot = await apiRequest<{
-        overview: any;
-        sellers: any[];
-        users: any[];
-        products: any[];
-        categories: any[];
-        promotions: any[];
-        orders: any[];
-        complaints: any[];
-        refunds?: RefundRequest[];
-      }>(`/api/admin/bootstrap${qs}`);
+      const [boot, contentRes] = await Promise.all([
+        apiRequest<{
+          overview: any;
+          sellers: any[];
+          users: any[];
+          products: any[];
+          categories: any[];
+          promotions: any[];
+          orders: any[];
+          complaints: any[];
+          refunds?: RefundRequest[];
+          mainAdminHasPassword?: boolean;
+        }>(`/api/admin/bootstrap${qs}`),
+        apiRequest<{
+          faqs: FaqEntry[];
+          contactSubmissions: AdminContactSubmission[];
+          reviewsModeration: AdminReviewModeration[];
+          policies: PolicyDocument[];
+          siteInfo: {
+            contactName: string;
+            email: string;
+            phone: string;
+            whatsappDisplay: string;
+            supportHours: string;
+            operatingRegion: string;
+            publicGatewayNotice: string;
+          };
+        }>('/api/admin/content').catch(() => null),
+      ]);
 
       setOverview(boot.overview || null);
+      if (contentRes) {
+        setCmsContent(contentRes);
+      }
       if (boot.overview?.settings) {
         setGaMeasurementIdInput(boot.overview.settings.gaMeasurementId || '');
         setProhibitedKeywordsInput(boot.overview.settings.prohibitedKeywordsText || '');
@@ -195,6 +265,9 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       setOrdersList(boot.orders || []);
       setComplaintsList(boot.complaints || []);
       setRefundsList(boot.refunds || []);
+      if (typeof boot.mainAdminHasPassword === 'boolean') {
+        setMainAdminHasPassword(boot.mainAdminHasPassword);
+      }
     } catch (err: any) {
       if (!options.preserveBanner) {
         showError(err?.message || 'Unable to load admin records. Tap Refresh Data to try again.');
@@ -336,6 +409,117 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     }
   };
 
+  const handleCreateAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingAdmin(true);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/admin/admins', {
+        method: 'POST',
+        body: {
+          fullName: createAdminForm.fullName,
+          email: createAdminForm.email,
+          phone: createAdminForm.phone,
+          password: createAdminForm.password,
+        },
+      });
+      setCreateAdminForm({ fullName: '', email: '', phone: '', password: '' });
+      await loadAdminData({ preserveBanner: true });
+      showSuccess(res.message);
+    } catch (err: any) {
+      showError(err?.message || 'Could not create delegated administrator account.');
+    } finally {
+      setCreatingAdmin(false);
+    }
+  };
+
+  const handleResetAdminPassword = async (adminId: number) => {
+    if (!resetPwValue) {
+      showError('Enter a strong new password first.');
+      return;
+    }
+    setResettingAdminPw(true);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/admin/admins/${adminId}/reset-password`, {
+        method: 'POST',
+        body: { newPassword: resetPwValue },
+      });
+      setResetPwAdminId(null);
+      setResetPwValue('');
+      await loadAdminData({ preserveBanner: true });
+      showSuccess(res.message);
+    } catch (err: any) {
+      showError(err?.message || 'Could not reset administrator password.');
+    } finally {
+      setResettingAdminPw(false);
+    }
+  };
+
+  const handleToggleAdminStatus = async (adminAccount: any) => {
+    const nextStatus = adminAccount.accountStatus === 'Suspended' ? 'Active' : 'Suspended';
+    setBusyAdminId(adminAccount.id);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/admin/users/${adminAccount.id}/status`, {
+        method: 'PATCH',
+        body: { accountStatus: nextStatus },
+      });
+      await loadAdminData({ preserveBanner: true });
+      showSuccess(res.message);
+    } catch (err: any) {
+      showError(err?.message || 'Could not update administrator status.');
+    } finally {
+      setBusyAdminId(null);
+    }
+  };
+
+  const handleRevokeAdmin = async (adminId: number) => {
+    setBusyAdminId(adminId);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/admin/admins/${adminId}`, {
+        method: 'DELETE',
+      });
+      setConfirmRevokeAdminId(null);
+      setResetPwAdminId(null);
+      setResetPwValue('');
+      await loadAdminData({ preserveBanner: true });
+      showSuccess(res.message);
+    } catch (err: any) {
+      showError(err?.message || 'Could not revoke administrator access.');
+    } finally {
+      setBusyAdminId(null);
+    }
+  };
+
+  const handleSaveMainAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mainPwForm.newPassword !== mainPwForm.confirmPassword) {
+      showError('New password and confirmation do not match.');
+      return;
+    }
+    setSavingMainPw(true);
+    try {
+      const res = await apiRequest<{ message: string; mainAdminHasPassword?: boolean }>(
+        '/api/admin/account/password',
+        {
+          method: 'POST',
+          body: {
+            currentPassword: mainPwForm.currentPassword,
+            newPassword: mainPwForm.newPassword,
+          },
+        }
+      );
+      setMainPwForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      if (typeof res.mainAdminHasPassword === 'boolean') {
+        setMainAdminHasPassword(res.mainAdminHasPassword);
+      }
+      await loadAdminData({ preserveBanner: true });
+      showSuccess(res.message);
+    } catch (err: any) {
+      showError(err?.message || 'Could not update Main Administrator password.');
+    } finally {
+      setSavingMainPw(false);
+    }
+  };
+
   if (!user || user.role !== 'admin') {
     return (
       <div className="max-w-md mx-auto px-3 sm:px-4 py-10 sm:py-16">
@@ -426,6 +610,8 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
     return rank(a.stage) - rank(b.stage);
   });
 
+  const newContactsCount = (cmsContent?.contactSubmissions || []).filter((c) => c.status === 'New').length;
+
   const tabs: Array<{ id: AdminTab; label: string; badge?: number; icon: React.ReactNode }> = [
     { id: 'overview', label: 'Overview & Logs', icon: <BarChart3 className="w-4 h-4" /> },
     {
@@ -445,15 +631,32 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       icon: <RotateCcw className="w-4 h-4" />,
     },
     { id: 'complaints', label: 'Complaints', icon: <MessageSquareWarning className="w-4 h-4" /> },
+    {
+      id: 'content',
+      label: 'Content & Policies',
+      badge: newContactsCount,
+      icon: <FileText className="w-4 h-4" />,
+    },
   ];
 
   return (
     <div className="max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-5 sm:space-y-6">
       <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1F3A]">
-            AIDOOMART Private Admin Dashboard
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1F3A]">
+              AIDOOMART Private Admin Dashboard
+            </h1>
+            <span
+              className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
+                user.isMainAdmin
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+            >
+              {user.isMainAdmin ? 'Main Administrator' : 'Delegated Administrator'}
+            </span>
+          </div>
           <p className="text-sm font-semibold text-[#F97316] mt-0.5">{greeting}</p>
           <p className="text-xs text-slate-500 break-all">{user.email}</p>
         </div>
@@ -479,6 +682,31 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
         <div className="flex items-start gap-2.5 text-xs font-semibold text-red-800 bg-red-50 border border-red-200 px-4 py-3 rounded-xl">
           <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
           <span className="break-words">{errorBanner}</span>
+        </div>
+      )}
+
+      {user.isMainAdmin && !mainAdminHasPassword && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <KeyRound className="w-5 h-5 text-[#F97316] shrink-0 mt-0.5" />
+            <div className="text-xs text-slate-800">
+              <p className="font-bold text-[#0B1F3A]">
+                Main Administrator Password Not Set Yet
+              </p>
+              <p className="text-slate-700 mt-0.5">
+                You are signed in via Google, so no local password is saved yet. Set your Main Administrator password in the <strong>Accounts</strong> tab to enable email &amp; password sign-in.
+              </p>
+            </div>
+          </div>
+          {tab !== 'users' && (
+            <button
+              type="button"
+              onClick={() => setTab('users')}
+              className="px-4 py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-semibold shrink-0 self-start sm:self-auto"
+            >
+              Set Password Now &rarr;
+            </button>
+          )}
         </div>
       )}
 
@@ -1015,7 +1243,13 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                         <p className="text-xs text-slate-500 mt-0.5 break-words">
                           Address: {s.physicalAddress || 'Not provided yet'}{' '}
                           {s.locationCity ? `(${s.locationCity})` : ''}
+                          {s.ghanaPostGps ? ` · GPS: ${s.ghanaPostGps}` : ''}
                         </p>
+                        {s.ghanaCardNumber && (
+                          <p className="text-xs text-slate-600 mt-0.5 font-mono">
+                            Ghana Card ID: <strong>{s.ghanaCardNumber}</strong>
+                          </p>
+                        )}
                         <div className="flex flex-wrap gap-1.5 mt-2">
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
@@ -1027,6 +1261,19 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                             {s.agreementAccepted
                               ? `Agreement Signed (${s.agreementVersion || '10%'})`
                               : 'Agreement Pending'}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                              s.ghanaCardNumber && (s.documents?.length || 0) > 0
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {s.ghanaCardNumber && (s.documents?.length || 0) > 0
+                              ? 'Ghana Card KYC Submitted'
+                              : s.ghanaCardNumber
+                                ? 'Ghana Card ID Only (No Scans)'
+                                : 'Ghana Card KYC Pending'}
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border ${
@@ -1072,22 +1319,37 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                   {/* Private Verification Documents */}
                   <div className="space-y-2">
                     <p className="text-xs font-semibold text-slate-700">
-                      Private Supporting Documents ({s.documents?.length || 0})
+                      Private KYC &amp; Supporting Documents ({s.documents?.length || 0})
                     </p>
                     {s.documents?.length > 0 ? (
                       <div className="flex flex-wrap gap-2">
-                        {s.documents.map((doc: any) => (
-                          <a
-                            key={doc.id}
-                            href={`/api/admin/documents/${doc.id}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-[#0B1F3A]"
-                          >
-                            <FileText className="w-3.5 h-3.5 text-[#F97316] shrink-0" />
-                            <span className="break-all">{doc.originalName}</span>
-                          </a>
-                        ))}
+                        {s.documents.map((doc: any) => {
+                          const docTypeLabel =
+                            doc.docType === 'ghana_card_front'
+                              ? 'Ghana Card Front'
+                              : doc.docType === 'ghana_card_back'
+                                ? 'Ghana Card Back'
+                                : doc.docType === 'business_registration'
+                                  ? 'ORC Registration'
+                                  : doc.docType === 'proof_of_address'
+                                    ? 'Proof of Address'
+                                    : 'Supporting Doc';
+                          return (
+                            <a
+                              key={doc.id}
+                              href={`/api/admin/documents/${doc.id}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-medium text-[#0B1F3A]"
+                            >
+                              <FileText className="w-3.5 h-3.5 text-[#F97316] shrink-0" />
+                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700 shrink-0">
+                                {docTypeLabel}
+                              </span>
+                              <span className="break-all">{doc.originalName}</span>
+                            </a>
+                          );
+                        })}
                       </div>
                     ) : (
                       <p className="text-xs text-slate-400">No verification documents uploaded yet.</p>
@@ -1297,133 +1559,490 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
 
       {/* ACCOUNTS */}
       {tab === 'users' && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          {/* Mobile Card List */}
-          <div className="md:hidden divide-y divide-slate-100 text-xs">
-            {usersList.map((u) => {
-              const accountDisplayName =
-                u.role === 'seller'
-                  ? u.businessName || getFirstName(u.fullName)
-                  : getFirstName(u.fullName);
-              return (
-                <div key={u.id} className="p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="font-bold text-sm text-[#0B1F3A] break-words">
-                        {accountDisplayName}
-                      </p>
-                      <p className="text-slate-600 break-all">{u.email}</p>
-                    </div>
-                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold capitalize shrink-0">
-                      {u.role}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-                    <span>Email Verified: {u.emailVerified ? 'Yes' : 'No'}</span>
-                    <span>Status: <strong>{u.accountStatus}</strong></span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {u.role === 'seller' && (
-                      <button
-                        type="button"
-                        onClick={() => setTab('sellers')}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0B1F3A] text-white font-semibold"
-                      >
-                        Review Seller
-                      </button>
-                    )}
-                    {u.role !== 'admin' && (
-                      <select
-                        value={u.accountStatus}
-                        onChange={async (e) => {
-                          try {
-                            await apiRequest(`/api/admin/users/${u.id}/status`, {
-                              method: 'PATCH',
-                              body: { accountStatus: e.target.value },
-                            });
-                            showSuccess(`Updated ${u.email} status.`);
-                            await loadAdminData();
-                          } catch (err: any) {
-                            showError(err?.message || 'Could not update account status.');
-                          }
-                        }}
-                        className="min-h-[36px] px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white"
-                      >
-                        <option value="Active">Active</option>
-                        <option value="Restricted">Restricted</option>
-                        <option value="Suspended">Suspended</option>
-                      </select>
-                    )}
+        <div className="space-y-6">
+          {user.isMainAdmin ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#0B1F3A] flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#F97316]" />
+                    <span>Administrator Team Management</span>
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Create delegated administrator accounts for trusted staff and manage all password resets strictly from your Main Administrator dashboard.
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold self-start sm:self-auto">
+                  Main Admin Only
+                </span>
+              </div>
+
+              <form
+                onSubmit={handleSaveMainAdminPassword}
+                className={`rounded-xl border p-4 space-y-3 ${
+                  mainAdminHasPassword
+                    ? 'bg-slate-50 border-slate-200'
+                    : 'bg-amber-50 border-amber-300'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-[#0B1F3A] flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-[#F97316]" />
+                      <span>
+                        {mainAdminHasPassword
+                          ? 'Change My Main Administrator Password'
+                          : 'Set My Main Administrator Password'}
+                      </span>
+                    </h3>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      {mainAdminHasPassword
+                        ? 'Update the email/password login credentials for your Main Administrator account.'
+                        : 'No password is saved in this database yet (currently Google Sign-In only). Set one below so email & password sign-in works immediately.'}
+                    </p>
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {mainAdminHasPassword && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Current Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        value={mainPwForm.currentPassword}
+                        onChange={(e) =>
+                          setMainPwForm({ ...mainPwForm, currentPassword: e.target.value })
+                        }
+                        placeholder="Current password"
+                        className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      New Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={mainPwForm.newPassword}
+                      onChange={(e) =>
+                        setMainPwForm({ ...mainPwForm, newPassword: e.target.value })
+                      }
+                      placeholder="8+ chars, upper/lower/num/symbol"
+                      className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      Confirm New Password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={mainPwForm.confirmPassword}
+                      onChange={(e) =>
+                        setMainPwForm({ ...mainPwForm, confirmPassword: e.target.value })
+                      }
+                      placeholder="Repeat new password"
+                      className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingMainPw}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[36px] px-4 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-60 text-white text-xs font-semibold"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>
+                      {savingMainPw
+                        ? 'Saving...'
+                        : mainAdminHasPassword
+                          ? 'Update Main Admin Password'
+                          : 'Save Main Admin Password'}
+                    </span>
+                  </button>
+                </div>
+              </form>
 
-          {/* Desktop Table */}
-          <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="px-4 py-3 font-semibold">Buyer First Name / Seller Business</th>
-                  <th className="px-4 py-3 font-semibold">Email</th>
-                  <th className="px-4 py-3 font-semibold">Role</th>
-                  <th className="px-4 py-3 font-semibold">Verified</th>
-                  <th className="px-4 py-3 font-semibold">Status</th>
-                  <th className="px-4 py-3 font-semibold text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {usersList.map((u) => {
-                  const accountDisplayName =
-                    u.role === 'seller'
-                      ? u.businessName || getFirstName(u.fullName)
-                      : getFirstName(u.fullName);
-                  return (
-                    <tr key={u.id}>
-                      <td className="px-4 py-3 font-semibold text-[#0B1F3A]">{accountDisplayName}</td>
-                      <td className="px-4 py-3">{u.email}</td>
-                      <td className="px-4 py-3 capitalize">{u.role}</td>
-                      <td className="px-4 py-3">{u.emailVerified ? 'Yes' : 'No'}</td>
-                      <td className="px-4 py-3 font-semibold">{u.accountStatus}</td>
-                      <td className="px-4 py-3 text-right space-x-2">
-                        {u.role === 'seller' && (
-                          <button
-                            type="button"
-                            onClick={() => setTab('sellers')}
-                            className="px-2.5 py-1 rounded border border-[#0B1F3A] text-[#0B1F3A] hover:bg-[#0B1F3A] hover:text-white font-semibold"
-                          >
-                            Review
-                          </button>
+              <form
+                onSubmit={handleCreateAdmin}
+                className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4"
+              >
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    value={createAdminForm.fullName}
+                    onChange={(e) =>
+                      setCreateAdminForm({ ...createAdminForm, fullName: e.target.value })
+                    }
+                    placeholder="e.g. Kwame Boateng"
+                    className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Administrator Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={createAdminForm.email}
+                    onChange={(e) =>
+                      setCreateAdminForm({ ...createAdminForm, email: e.target.value })
+                    }
+                    placeholder="staff@shopaidoomart.com"
+                    className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Phone (optional)
+                  </label>
+                  <input
+                    type="tel"
+                    value={createAdminForm.phone}
+                    onChange={(e) =>
+                      setCreateAdminForm({ ...createAdminForm, phone: e.target.value })
+                    }
+                    placeholder="+233..."
+                    className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Initial Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={createAdminForm.password}
+                    onChange={(e) =>
+                      setCreateAdminForm({ ...createAdminForm, password: e.target.value })
+                    }
+                    placeholder="8+ chars, upper/lower/num/symbol"
+                    className="w-full min-h-[38px] px-3 py-2 border border-slate-300 rounded-lg bg-white text-xs"
+                  />
+                </div>
+                <div className="md:col-span-2 lg:col-span-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] text-slate-500">
+                    Delegated administrators cannot reset their own passwords, create other admins, or modify the Main Administrator account.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={creatingAdmin}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 py-2 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{creatingAdmin ? 'Creating Admin...' : 'Create Administrator'}</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+                {usersList
+                  .filter((u) => u.role === 'admin')
+                  .map((adm) => {
+                    const isResetOpen = resetPwAdminId === adm.id;
+                    const isRevokeConfirm = confirmRevokeAdminId === adm.id;
+                    const isBusy = busyAdminId === adm.id;
+                    return (
+                      <div key={adm.id} className="p-4 bg-white space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-sm text-[#0B1F3A] break-words">
+                                {adm.fullName}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                  adm.isMainAdmin
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-blue-50 text-blue-800 border-blue-200'
+                                }`}
+                              >
+                                {adm.isMainAdmin ? 'Main Administrator' : 'Delegated Administrator'}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                  adm.accountStatus === 'Active'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {adm.accountStatus}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600 break-all">
+                              {adm.email}
+                              {adm.phone ? ` · ${adm.phone}` : ''}
+                            </p>
+                          </div>
+
+                          {adm.isMainAdmin ? (
+                            <span className="text-[11px] text-slate-500 font-medium shrink-0">
+                              Primary Owner Account (Protected)
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  if (isResetOpen) {
+                                    setResetPwAdminId(null);
+                                    setResetPwValue('');
+                                  } else {
+                                    setConfirmRevokeAdminId(null);
+                                    setResetPwAdminId(adm.id);
+                                    setResetPwValue('');
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 min-h-[34px] px-3 py-1.5 rounded-lg border border-[#0B1F3A] text-[#0B1F3A] hover:bg-[#0B1F3A] hover:text-white text-xs font-semibold"
+                              >
+                                <KeyRound className="w-3.5 h-3.5" />
+                                <span>Reset Password</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleToggleAdminStatus(adm)}
+                                className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-60"
+                              >
+                                {adm.accountStatus === 'Suspended' ? 'Activate' : 'Suspend'}
+                              </button>
+                              {isRevokeConfirm ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => handleRevokeAdmin(adm.id)}
+                                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-60"
+                                  >
+                                    {isBusy ? 'Revoking...' : 'Confirm Revoke'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmRevokeAdminId(null)}
+                                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-600"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setResetPwAdminId(null);
+                                    setConfirmRevokeAdminId(adm.id);
+                                  }}
+                                  className="inline-flex items-center gap-1 min-h-[34px] px-3 py-1.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 text-xs font-semibold"
+                                >
+                                  <UserX className="w-3.5 h-3.5" />
+                                  <span>Revoke Admin</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {isResetOpen && !adm.isMainAdmin && (
+                          <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-slate-100">
+                            <input
+                              type="password"
+                              value={resetPwValue}
+                              onChange={(e) => setResetPwValue(e.target.value)}
+                              placeholder="Enter new strong password (8+ chars, upper/lower/num/symbol)"
+                              className="flex-1 min-h-[36px] px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                            />
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={resettingAdminPw}
+                                onClick={() => handleResetAdminPassword(adm.id)}
+                                className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:opacity-60 text-white text-xs font-semibold"
+                              >
+                                {resettingAdminPw ? 'Updating...' : 'Save New Password'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={resettingAdminPw}
+                                onClick={() => {
+                                  setResetPwAdminId(null);
+                                  setResetPwValue('');
+                                }}
+                                className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
                         )}
-                        {u.role !== 'admin' && (
-                          <select
-                            value={u.accountStatus}
-                            onChange={async (e) => {
-                              try {
-                                await apiRequest(`/api/admin/users/${u.id}/status`, {
-                                  method: 'PATCH',
-                                  body: { accountStatus: e.target.value },
-                                });
-                                showSuccess(`Updated ${u.email} status.`);
-                                await loadAdminData();
-                              } catch (err: any) {
-                                showError(err?.message || 'Could not update account status.');
-                              }
-                            }}
-                            className="px-2 py-1 border border-slate-300 rounded text-xs"
-                          >
-                            <option value="Active">Active</option>
-                            <option value="Restricted">Restricted</option>
-                            <option value="Suspended">Suspended</option>
-                          </select>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          ) : (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs text-slate-700">
+              You are signed in as a <strong>Delegated Administrator</strong>. Creating additional administrators or resetting administrator passwords can only be done by the Main Administrator.
+            </div>
+          )}
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {/* Mobile Card List */}
+            <div className="md:hidden divide-y divide-slate-100 text-xs">
+              {usersList.map((u) => {
+                const accountDisplayName =
+                  u.role === 'seller'
+                    ? u.businessName || getFirstName(u.fullName)
+                    : getFirstName(u.fullName);
+                const roleLabel =
+                  u.role === 'admin'
+                    ? u.isMainAdmin
+                      ? 'Main Admin'
+                      : 'Delegated Admin'
+                    : u.role;
+                return (
+                  <div key={u.id} className="p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm text-[#0B1F3A] break-words">
+                          {accountDisplayName}
+                        </p>
+                        <p className="text-slate-600 break-all">{u.email}</p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold capitalize shrink-0">
+                        {roleLabel}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                      <span>Email Verified: {u.emailVerified ? 'Yes' : 'No'}</span>
+                      <span>Status: <strong>{u.accountStatus}</strong></span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {u.role === 'seller' && (
+                        <button
+                          type="button"
+                          onClick={() => setTab('sellers')}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0B1F3A] text-white font-semibold"
+                        >
+                          Review Seller
+                        </button>
+                      )}
+                      {u.role !== 'admin' && (
+                        <select
+                          value={u.accountStatus}
+                          onChange={async (e) => {
+                            try {
+                              await apiRequest(`/api/admin/users/${u.id}/status`, {
+                                method: 'PATCH',
+                                body: { accountStatus: e.target.value },
+                              });
+                              showSuccess(`Updated ${u.email} status.`);
+                              await loadAdminData();
+                            } catch (err: any) {
+                              showError(err?.message || 'Could not update account status.');
+                            }
+                          }}
+                          className="min-h-[36px] px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white"
+                        >
+                          <option value="Active">Active</option>
+                          <option value="Restricted">Restricted</option>
+                          <option value="Suspended">Suspended</option>
+                        </select>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 font-semibold">Buyer First Name / Seller Business</th>
+                    <th className="px-4 py-3 font-semibold">Email</th>
+                    <th className="px-4 py-3 font-semibold">Role</th>
+                    <th className="px-4 py-3 font-semibold">Verified</th>
+                    <th className="px-4 py-3 font-semibold">Status</th>
+                    <th className="px-4 py-3 font-semibold text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {usersList.map((u) => {
+                    const accountDisplayName =
+                      u.role === 'seller'
+                        ? u.businessName || getFirstName(u.fullName)
+                        : getFirstName(u.fullName);
+                    const roleLabel =
+                      u.role === 'admin'
+                        ? u.isMainAdmin
+                          ? 'Main Admin'
+                          : 'Delegated Admin'
+                        : u.role;
+                    return (
+                      <tr key={u.id}>
+                        <td className="px-4 py-3 font-semibold text-[#0B1F3A]">{accountDisplayName}</td>
+                        <td className="px-4 py-3">{u.email}</td>
+                        <td className="px-4 py-3 capitalize">{roleLabel}</td>
+                        <td className="px-4 py-3">{u.emailVerified ? 'Yes' : 'No'}</td>
+                        <td className="px-4 py-3 font-semibold">{u.accountStatus}</td>
+                        <td className="px-4 py-3 text-right space-x-2">
+                          {u.role === 'seller' && (
+                            <button
+                              type="button"
+                              onClick={() => setTab('sellers')}
+                              className="px-2.5 py-1 rounded border border-[#0B1F3A] text-[#0B1F3A] hover:bg-[#0B1F3A] hover:text-white font-semibold"
+                            >
+                              Review
+                            </button>
+                          )}
+                          {u.role !== 'admin' && (
+                            <select
+                              value={u.accountStatus}
+                              onChange={async (e) => {
+                                try {
+                                  await apiRequest(`/api/admin/users/${u.id}/status`, {
+                                    method: 'PATCH',
+                                    body: { accountStatus: e.target.value },
+                                  });
+                                  showSuccess(`Updated ${u.email} status.`);
+                                  await loadAdminData();
+                                } catch (err: any) {
+                                  showError(err?.message || 'Could not update account status.');
+                                }
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded text-xs"
+                            >
+                              <option value="Active">Active</option>
+                              <option value="Restricted">Restricted</option>
+                              <option value="Suspended">Suspended</option>
+                            </select>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -2081,6 +2700,11 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                     )}
                     <p className="text-slate-500">Order: {o.orderStatus}</p>
                     <p className="font-semibold text-[#F97316]">Payment: {o.paymentStatus}</p>
+                    {o.escrowStatus && o.escrowStatus !== 'Not Funded' && (
+                      <p className="text-slate-600">
+                        Escrow: <strong className="text-[#0B1F3A]">{o.escrowStatus}</strong>
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -2098,7 +2722,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                       <th className="px-3 py-2.5 font-semibold">Gateway</th>
                       <th className="px-3 py-2.5 font-semibold">Courier / Waybill</th>
                       <th className="px-3 py-2.5 font-semibold">Order Status</th>
-                      <th className="px-3 py-2.5 font-semibold">Payment Status</th>
+                      <th className="px-3 py-2.5 font-semibold">Payment &amp; Escrow</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -2129,8 +2753,13 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                           )}
                         </td>
                         <td className="px-3 py-2.5">{o.orderStatus}</td>
-                        <td className="px-3 py-2.5 font-semibold text-[#F97316]">
-                          {o.paymentStatus}
+                        <td className="px-3 py-2.5">
+                          <span className="font-semibold text-[#F97316] block">{o.paymentStatus}</span>
+                          {o.escrowStatus && o.escrowStatus !== 'Not Funded' && (
+                            <span className="text-[11px] font-medium text-[#0B1F3A] block">
+                              Escrow: {o.escrowStatus}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -2384,6 +3013,20 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
             </div>
           )}
         </div>
+      )}
+
+      {/* CONTENT & POLICIES CMS */}
+      {tab === 'content' && cmsContent && (
+        <AdminContentManager
+          faqs={cmsContent.faqs}
+          contactSubmissions={cmsContent.contactSubmissions}
+          reviewsModeration={cmsContent.reviewsModeration}
+          policies={cmsContent.policies}
+          siteInfo={cmsContent.siteInfo}
+          onReload={() => loadAdminData({ preserveBanner: true })}
+          onSuccess={showSuccess}
+          onError={showError}
+        />
       )}
     </div>
   );

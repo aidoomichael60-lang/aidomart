@@ -60,26 +60,30 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
       : null;
 
   const navLinks = [
-    { label: 'Home', path: '/' },
     { label: 'Shop', path: '/shop' },
     { label: 'Sellers', path: '/sellers' },
-    { label: 'Categories', path: '/categories' },
+    { label: 'About', path: '/about' },
+    { label: 'How It Works', path: '/how-it-works' },
+    { label: 'FAQ', path: '/faq' },
     { label: 'Track Order', path: '/track-order' },
-    { label: 'Contact', path: '/#contact' },
+    { label: 'Contact', path: '/contact' },
+  ];
+
+  const mobileExtraLinks = [
+    { label: 'Home', path: '/' },
+    { label: 'Categories', path: '/categories' },
+    { label: 'Customer Feedback', path: '/customer-feedback' },
+    { label: 'Terms of Service', path: '/terms' },
+    { label: 'Shipping & Delivery Policy', path: '/shipping-policy' },
+    { label: 'Refund Policy', path: '/refund-policy' },
+    { label: 'Privacy Policy', path: '/privacy-policy' },
   ];
 
   const handleLinkClick = (path: string) => {
     setMobileMenuOpen(false);
     setNotifOpen(false);
     if (path === '/#contact') {
-      if (currentPath !== '/') {
-        onNavigate('/');
-        setTimeout(() => {
-          document.getElementById('contact')?.scrollIntoView({ behavior: 'smooth' });
-        }, 120);
-      } else {
-        document.getElementById('contact')?.scrollIntoView({ behavior: 'smooth' });
-      }
+      onNavigate('/contact');
       return;
     }
     onNavigate(path);
@@ -87,7 +91,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
   const dashboardPath =
     user?.role === 'admin'
-      ? '/admin'
+      ? '/myaidoo'
       : user?.role === 'seller'
         ? '/seller-dashboard'
         : '/buyer-dashboard';
@@ -116,8 +120,8 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
         </button>
 
         {/* Zone 2: Public Navigation Links & Search */}
-        <div className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium text-slate-200 min-w-0">
-          <nav className="flex items-center gap-5 lg:gap-6">
+        <div className="hidden md:flex items-center gap-3.5 lg:gap-4 text-xs lg:text-sm font-medium text-slate-200 min-w-0">
+          <nav className="flex items-center gap-3.5 lg:gap-4">
             {navLinks.map((link) => {
               const active = currentPath === link.path;
               return (
@@ -426,6 +430,23 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
               </button>
             );
           })}
+          <div className="pt-2 border-t border-white/10 space-y-1">
+            {mobileExtraLinks.map((link) => {
+              const active = currentPath === link.path;
+              return (
+                <button
+                  key={link.path}
+                  type="button"
+                  onClick={() => handleLinkClick(link.path)}
+                  className={`block w-full text-left px-3 py-2 rounded-lg text-xs font-medium transition-colors ${
+                    active ? 'bg-white/15 text-white font-semibold' : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                  }`}
+                >
+                  {link.label}
+                </button>
+              );
+            })}
+          </div>
           <div className="pt-2 border-t border-white/10 flex flex-col gap-2">
             {user ? (
               <>

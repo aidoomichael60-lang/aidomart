@@ -62,8 +62,9 @@ export function createApp() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
     const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
     if (req.secure || fwdProto === 'https') {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -84,9 +85,26 @@ export function createApp() {
   }
 
   // Serve ONLY public seller/product images (private verification docs are strictly behind admin auth)
-  app.use('/uploads/public', express.static(PUBLIC_UPLOAD_DIR));
+  app.use(
+    '/uploads/public',
+    express.static(PUBLIC_UPLOAD_DIR, {
+      fallthrough: false,
+      setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+      },
+    })
+  );
+  app.use('/uploads/public', (_err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(404).json({ error: 'Uploaded asset not found.' });
+  });
   app.use('/uploads', (_req, res) => {
     res.status(404).json({ error: 'Uploaded asset not found.' });
+  });
+
+  app.get('/robots.txt', (_req, res) => {
+    res.type('text/plain').send('User-agent: *\nAllow: /\nDisallow: /api/\n');
   });
 
   // Disable caching on all API routes so auth sessions and newly published items are always fresh
@@ -94,6 +112,7 @@ export function createApp() {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     next();
   });
 

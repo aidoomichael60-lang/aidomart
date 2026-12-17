@@ -12,8 +12,10 @@ import {
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
 import {
+  attachActivePromosToProducts,
   evaluateCartPromotions,
   normalizePromoCodesInput,
+  parseQuantityTiersJson,
   type EvaluatedCartItem,
 } from '../promoEngine.ts';
 import {
@@ -23,6 +25,7 @@ import {
   PLATFORM_FEE_PERCENT,
   VALID_REFUND_REASONS,
 } from '../paystack.ts';
+import { resolveOrderCoordinatesSync } from '../geo.ts';
 
 export const buyerRouter = Router();
 
@@ -146,6 +149,22 @@ function formatOrderDetail(orderRow: Record<string, any>) {
     deliveryPin: orderRow.delivery_pin || '',
     deliveryConfirmedBy: orderRow.delivery_confirmed_by || '',
     deliveryConfirmedAt: orderRow.delivery_confirmed_at || null,
+    riderTrackingActive: Boolean(orderRow.rider_tracking_active),
+    riderLat: orderRow.rider_lat !== null && orderRow.rider_lat !== undefined ? Number(orderRow.rider_lat) : null,
+    riderLng: orderRow.rider_lng !== null && orderRow.rider_lng !== undefined ? Number(orderRow.rider_lng) : null,
+    riderHeading:
+      orderRow.rider_heading !== null && orderRow.rider_heading !== undefined
+        ? Number(orderRow.rider_heading)
+        : null,
+    riderSpeedKmh:
+      orderRow.rider_speed_kmh !== null && orderRow.rider_speed_kmh !== undefined
+        ? Number(orderRow.rider_speed_kmh)
+        : null,
+    riderUpdatedAt: orderRow.rider_updated_at || null,
+    pickupLat: orderRow.pickup_lat !== null && orderRow.pickup_lat !== undefined ? Number(orderRow.pickup_lat) : null,
+    pickupLng: orderRow.pickup_lng !== null && orderRow.pickup_lng !== undefined ? Number(orderRow.pickup_lng) : null,
+    dropoffLat: orderRow.dropoff_lat !== null && orderRow.dropoff_lat !== undefined ? Number(orderRow.dropoff_lat) : null,
+    dropoffLng: orderRow.dropoff_lng !== null && orderRow.dropoff_lng !== undefined ? Number(orderRow.dropoff_lng) : null,
     trackingEvents,
     createdAt: orderRow.created_at,
     updatedAt: orderRow.updated_at,
@@ -176,6 +195,9 @@ function formatOrderDetail(orderRow: Record<string, any>) {
           verifiedByName: paymentRow.verified_by_name,
           verifiedAt: paymentRow.verified_at,
           sellerNotes: paymentRow.seller_notes,
+          escrowStatus: paymentRow.escrow_status || 'Not Funded',
+          escrowReleasedAt: paymentRow.escrow_released_at || null,
+          escrowReleaseTrigger: paymentRow.escrow_release_trigger || '',
           history,
         }
       : null,
@@ -309,12 +331,28 @@ buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('
         const deliveryPin = generateDeliveryPin();
         const charges = calculateCheckoutCharges(totalAmount);
         const sellerPayRow = db
-          .prepare(`SELECT paystack_subaccount_code, agreement_accepted FROM seller_profiles WHERE user_id = ?`)
-          .get(sellerId) as { paystack_subaccount_code?: string; agreement_accepted?: number } | undefined;
+          .prepare(
+            `SELECT paystack_subaccount_code, agreement_accepted, location_city, physical_address
+             FROM seller_profiles WHERE user_id = ?`
+          )
+          .get(sellerId) as
+          | {
+              paystack_subaccount_code?: string;
+              agreement_accepted?: number;
+              location_city?: string;
+              physical_address?: string;
+            }
+          | undefined;
         const sellerPaystackReady = Boolean(
           isPaystackConfigured() &&
             sellerPayRow?.paystack_subaccount_code &&
             sellerPayRow?.agreement_accepted
+        );
+        const initialCoords = resolveOrderCoordinatesSync(
+          sellerPayRow?.location_city || sellerPayRow?.physical_address || '',
+          fulfillmentMethod === 'Pickup'
+            ? sellerPayRow?.location_city || sellerPayRow?.physical_address || ''
+            : deliveryAddress
         );
 
         const orderRes = db
@@ -323,8 +361,9 @@ buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('
               order_reference, checkout_batch_ref, buyer_id, buyer_name, buyer_email, buyer_phone,
               seller_id, fulfillment_method, delivery_address, delivery_notes,
               promo_code_used, discount_percent, subtotal_amount, discount_amount, total_amount,
-              processing_fee_amount, order_status, delivery_pin
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation', ?)`
+              processing_fee_amount, order_status, delivery_pin,
+              pickup_lat, pickup_lng, dropoff_lat, dropoff_lng
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Seller Confirmation', ?, ?, ?, ?, ?)`
           )
           .run(
             orderReference,
@@ -343,7 +382,11 @@ buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('
             discountAmount,
             totalAmount,
             charges.processingFeeAmount,
-            deliveryPin
+            deliveryPin,
+            initialCoords.pickupLat,
+            initialCoords.pickupLng,
+            initialCoords.dropoffLat,
+            initialCoords.dropoffLng
           );
 
         const orderId = Number(orderRes.lastInsertRowid);
@@ -683,6 +726,8 @@ buyerRouter.post(
              tracking_stage = 'Delivered / Completed',
              delivery_confirmed_by = 'buyer',
              delivery_confirmed_at = ?,
+             rider_tracking_active = 0,
+             rider_token_hash = '',
              updated_at = datetime('now')
          WHERE id = ?`
       ).run(confirmedAt, orderId);
@@ -699,11 +744,37 @@ buyerRouter.post(
         buyer.id
       );
 
+      const payRow = db
+        .prepare(`SELECT id, status, gateway_verified, escrow_status FROM payments WHERE order_id = ?`)
+        .get(orderId) as
+        | { id: number; status: string; gateway_verified: number; escrow_status: string }
+        | undefined;
+
+      if (
+        payRow &&
+        (payRow.gateway_verified === 1 || payRow.status === 'Payment Confirmed') &&
+        !['Disputed / Frozen', 'Refunded'].includes(payRow.escrow_status)
+      ) {
+        db.prepare(
+          `UPDATE payments
+           SET escrow_status = 'Released on Delivery PIN',
+               escrow_released_at = datetime('now'),
+               escrow_release_trigger = 'buyer',
+               updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(payRow.id);
+
+        db.prepare(
+          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+           VALUES (?, 'Escrow Released on Delivery Handover', ?, ?, 'Buyer confirmed physical delivery received.')`
+        ).run(payRow.id, payRow.status, buyer.id);
+      }
+
       createNotification({
         userId: order.seller_id,
         title: `Delivery Confirmed: ${order.order_reference}`,
-        message: `${buyer.fullName} confirmed delivery received for order ${order.order_reference}.`,
-        link: `/seller-dashboard?tab=orders`,
+        message: `${buyer.fullName} confirmed delivery received for order ${order.order_reference}. Escrow protection is now released.`,
+        link: `/seller-dashboard?tab=payments`,
         type: 'order_completed',
       });
     })();
@@ -788,7 +859,9 @@ buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), 
 
     db.prepare(
       `UPDATE orders
-       SET order_status = 'Cancelled', tracking_stage = 'Cancelled', tracking_note = ?, updated_at = datetime('now')
+       SET order_status = 'Cancelled', tracking_stage = 'Cancelled', tracking_note = ?,
+           rider_tracking_active = 0, rider_token_hash = '',
+           updated_at = datetime('now')
        WHERE id = ?`
     ).run(trackingNote, orderId);
 
@@ -803,8 +876,18 @@ buyerRouter.post('/buyer/orders/:id/cancel', requireAuth, requireRole('buyer'), 
         : payment.buyer_notes;
 
       db.prepare(
-        `UPDATE payments SET status = ?, buyer_notes = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(nextPaymentStatus, updatedNotes, payment.id);
+        `UPDATE payments
+         SET status = ?,
+             escrow_status = ?,
+             buyer_notes = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        nextPaymentStatus,
+        hasPaidOrReported ? 'Disputed / Frozen' : 'Not Funded',
+        updatedNotes,
+        payment.id
+      );
 
       db.prepare(
         `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -983,7 +1066,12 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
     ).run(refundRequestId, buyer.id, `[${reasonCategory}] ${reasonDetails}`);
 
     db.prepare(
-      `UPDATE payments SET status = 'Refund Pending', buyer_notes = ?, updated_at = datetime('now') WHERE id = ?`
+      `UPDATE payments
+       SET status = 'Refund Pending',
+           escrow_status = 'Disputed / Frozen',
+           buyer_notes = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
     ).run(combinedBuyerNotes, payment.id);
 
     db.prepare(
@@ -1005,7 +1093,7 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
         userId: adm.id,
         title: `New Refund Request: ${order.order_reference}`,
         message: `${buyer.fullName} requested GHS ${amountRequested.toFixed(2)} refund from ${order.business_name} (${reasonCategory}).`,
-        link: `/admin?tab=refunds`,
+        link: `/myaidoo?tab=refunds`,
         type: 'refund_requested',
       });
     }
@@ -1043,7 +1131,7 @@ buyerRouter.post('/buyer/orders/:id/request-refund', requireAuth, requireRole('b
          <strong>Reason:</strong> ${escapeHtml(reasonCategory)} — ${escapeHtml(reasonDetails)}</p>
     `,
     ctaLabel: 'View Refunds in Admin Dashboard',
-    ctaUrl: `${baseUrl}/admin?tab=refunds`,
+    ctaUrl: `${baseUrl}/myaidoo?tab=refunds`,
   }).catch(() => {});
 
   return res.json({
@@ -1097,10 +1185,21 @@ buyerRouter.post(
         `INSERT INTO refund_events (refund_request_id, stage, actor_user_id, actor_role, note)
          VALUES (?, 'Cancelled', ?, 'buyer', 'Buyer withdrew their refund request.')`
       ).run(refundId, buyer.id);
-      db.prepare(`UPDATE payments SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        restoredPaymentStatus,
-        row.payment_id
-      );
+      const orderState = db
+        .prepare(`SELECT order_status FROM orders WHERE id = ?`)
+        .get(row.order_id) as { order_status: string } | undefined;
+      const restoredEscrowStatus =
+        orderState?.order_status === 'Completed'
+          ? 'Released on Delivery PIN'
+          : 'Held Pending Handover PIN';
+
+      db.prepare(
+        `UPDATE payments
+         SET status = ?,
+             escrow_status = CASE WHEN gateway_verified = 1 OR status = 'Payment Confirmed' OR ? = 'Payment Confirmed' THEN ? ELSE 'Not Funded' END,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(restoredPaymentStatus, restoredPaymentStatus, restoredEscrowStatus, row.payment_id);
       db.prepare(
         `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
          VALUES (?, 'Buyer Withdrew Refund Request', ?, ?, 'Payment status restored.')`
@@ -1263,7 +1362,7 @@ buyerRouter.post('/buyer/complaints', requireAuth, requireRole('buyer'), (req: R
       userId: admin.id,
       title: 'New Marketplace Complaint',
       message: `${buyer.fullName} filed a complaint: "${subject}".`,
-      link: '/admin?tab=complaints',
+      link: '/myaidoo?tab=complaints',
       type: 'complaint',
     });
   }
@@ -1438,4 +1537,168 @@ buyerRouter.post('/buyer/messages/:sellerId/read', requireAuth, requireRole('buy
      WHERE buyer_id = ? AND seller_id = ? AND sender_id != ? AND is_read = 0`
   ).run(buyerId, sellerId, buyerId);
   return res.json({ ok: true });
+});
+
+buyerRouter.get('/buyer/wishlist', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const buyerId = req.authUser!.id;
+  const rows = db
+    .prepare(
+      `SELECT wi.id AS wishlistId, wi.saved_price AS savedPrice, wi.created_at AS savedAt,
+              p.*, c.name AS category_name, c.slug AS category_slug,
+              sp.id AS seller_profile_id, sp.business_name, sp.description AS seller_description,
+              sp.storefront_image, sp.verified_badge, sp.location_city,
+              sp.delivery_pickup_notes, sp.phone AS seller_phone,
+              (SELECT AVG(r.rating) FROM reviews r WHERE r.product_id = p.id) AS rating_avg,
+              (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS review_count
+       FROM wishlist_items wi
+       JOIN products p ON p.id = wi.product_id
+       JOIN categories c ON c.id = p.category_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u ON u.id = p.seller_id
+       WHERE wi.buyer_id = ?
+         AND p.published = 1
+         AND p.moderated_reason IS NULL
+         AND c.active = 1
+         AND sp.application_status = 'Approved'
+         AND u.account_status = 'Active'
+       ORDER BY wi.created_at DESC`
+    )
+    .all(buyerId) as Record<string, any>[];
+
+  const baseFormatted = rows.map((row) => ({
+    id: row.id,
+    sellerId: row.seller_id,
+    categoryId: row.category_id,
+    categoryName: row.category_name,
+    categorySlug: row.category_slug,
+    title: row.title,
+    description: row.description,
+    price: Number(row.price),
+    stock: Number(row.stock),
+    sizes: JSON.parse(row.sizes_json || '[]'),
+    colors: JSON.parse(row.colors_json || '[]'),
+    variations: JSON.parse(row.variations_json || '[]'),
+    quantityTiers: parseQuantityTiersJson(row.quantity_tiers_json),
+    images: JSON.parse(row.images_json || '[]'),
+    published: Boolean(row.published),
+    moderatedReason: row.moderated_reason,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    ratingAvg: row.rating_avg !== null && row.rating_avg !== undefined ? Number(Number(row.rating_avg).toFixed(1)) : null,
+    reviewCount: Number(row.review_count || 0),
+    seller: {
+      id: row.seller_profile_id,
+      userId: row.seller_id,
+      businessName: row.business_name,
+      description: row.seller_description || '',
+      storefrontImage: row.storefront_image || null,
+      verifiedBadge: Boolean(row.verified_badge),
+      locationCity: row.location_city || '',
+      deliveryPickupNotes: row.delivery_pickup_notes || '',
+      phone: row.seller_phone || '',
+    },
+    wishlistId: Number(row.wishlistId),
+    savedPrice: Number(row.savedPrice),
+    savedAt: String(row.savedAt),
+  }));
+
+  const withPromos = attachActivePromosToProducts(baseFormatted).map((item) => {
+    const priceDropAmount = Number(Math.max(0, item.savedPrice - item.price).toFixed(2));
+    return {
+      ...item,
+      priceDropAmount,
+      hasPriceDrop: priceDropAmount >= 0.01,
+    };
+  });
+
+  return res.json({
+    items: withPromos,
+    productIds: withPromos.map((i) => i.id),
+  });
+});
+
+buyerRouter.post('/buyer/wishlist', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const buyerId = req.authUser!.id;
+  const productId = parsePositiveIntId(req.body?.productId);
+  if (!productId) {
+    return res.status(400).json({ error: 'Valid product ID is required.' });
+  }
+  const product = db
+    .prepare(
+      `SELECT p.id, p.title, p.price
+       FROM products p
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u ON u.id = p.seller_id
+       WHERE p.id = ? AND p.published = 1 AND p.moderated_reason IS NULL
+         AND sp.application_status = 'Approved' AND u.account_status = 'Active'`
+    )
+    .get(productId) as { id: number; title: string; price: number } | undefined;
+
+  if (!product) {
+    return res.status(404).json({ error: 'Product is not available to save.' });
+  }
+
+  db.prepare(
+    `INSERT INTO wishlist_items (buyer_id, product_id, saved_price)
+     VALUES (?, ?, ?)
+     ON CONFLICT(buyer_id, product_id) DO NOTHING`
+  ).run(buyerId, productId, Number(product.price));
+
+  return res.status(201).json({
+    saved: true,
+    productId,
+    message: `"${product.title}" saved to your Wishlist for price-drop & promo alerts.`,
+  });
+});
+
+buyerRouter.post('/buyer/wishlist/:productId/toggle', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const buyerId = req.authUser!.id;
+  const productId = parsePositiveIntId(req.params.productId);
+  if (!productId) {
+    return res.status(400).json({ error: 'Valid product ID is required.' });
+  }
+
+  const existing = db
+    .prepare(`SELECT id FROM wishlist_items WHERE buyer_id = ? AND product_id = ?`)
+    .get(buyerId, productId) as { id: number } | undefined;
+
+  if (existing) {
+    db.prepare(`DELETE FROM wishlist_items WHERE id = ?`).run(existing.id);
+    return res.json({ saved: false, productId, message: 'Removed from your Saved Wishlist.' });
+  }
+
+  const product = db
+    .prepare(
+      `SELECT p.id, p.title, p.price
+       FROM products p
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u ON u.id = p.seller_id
+       WHERE p.id = ? AND p.published = 1 AND p.moderated_reason IS NULL
+         AND sp.application_status = 'Approved' AND u.account_status = 'Active'`
+    )
+    .get(productId) as { id: number; title: string; price: number } | undefined;
+
+  if (!product) {
+    return res.status(404).json({ error: 'Product is not available to save.' });
+  }
+
+  db.prepare(
+    `INSERT INTO wishlist_items (buyer_id, product_id, saved_price) VALUES (?, ?, ?)`
+  ).run(buyerId, productId, Number(product.price));
+
+  return res.status(201).json({
+    saved: true,
+    productId,
+    message: `"${product.title}" saved! We will alert you on price drops and promos.`,
+  });
+});
+
+buyerRouter.delete('/buyer/wishlist/:productId', requireAuth, requireRole('buyer'), (req: Request, res: Response) => {
+  const buyerId = req.authUser!.id;
+  const productId = parsePositiveIntId(req.params.productId);
+  if (!productId) {
+    return res.status(400).json({ error: 'Valid product ID is required.' });
+  }
+  db.prepare(`DELETE FROM wishlist_items WHERE buyer_id = ? AND product_id = ?`).run(buyerId, productId);
+  return res.json({ saved: false, productId, message: 'Removed from your Saved Wishlist.' });
 });

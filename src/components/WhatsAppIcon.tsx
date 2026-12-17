@@ -37,3 +37,7 @@ export function buildWhatsAppUrl(rawPhone?: string | null, prefillText?: string)
   const base = `https://wa.me/${digits}`;
   return prefillText ? `${base}?text=${encodeURIComponent(prefillText)}` : base;
 }
+
+export function buildWhatsAppShareMessageUrl(shareText: string): string {
+  return `https://wa.me/?text=${encodeURIComponent(shareText)}`;
+}

@@ -2,15 +2,26 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, createNotification, recordActivityLog } from '../db.ts';
-import { escapeHtml, isSafeUploadFilename, parsePositiveIntId, sanitizeText } from '../security.ts';
+import { db, createNotification, recordActivityLog, SINGLE_ADMIN_EMAIL } from '../db.ts';
+import {
+  createRateLimiter,
+  escapeHtml,
+  hashPassword,
+  isSafeUploadFilename,
+  parsePositiveIntId,
+  sanitizeText,
+  validatePasswordStrength,
+  verifyPassword,
+} from '../security.ts';
 import { sendTransactionalEmail } from '../email.ts';
+import { DEFAULT_POLICIES } from '../cmsDefaults.ts';
 import {
   ALLOWED_DOC_MIME,
   getAppBaseUrl,
   getPlatformSetting,
   PRIVATE_UPLOAD_DIR,
   requireAuth,
+  requireMainAdmin,
   requireRole,
 } from '../middleware.ts';
 import { createRefund, isPaystackConfigured, PLATFORM_FEE_PERCENT } from '../paystack.ts';
@@ -23,6 +34,12 @@ import {
 } from '../productModeration.ts';
 
 export const adminRouter = Router();
+
+const adminSensitiveLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 12,
+  prefix: 'admin_sensitive',
+});
 
 adminRouter.use(requireAuth, requireRole('admin'));
 
@@ -178,6 +195,8 @@ function buildSellersData() {
       categories: JSON.parse(row.categories_json || '[]'),
       physicalAddress: row.physical_address,
       locationCity: row.location_city,
+      ghanaPostGps: row.ghana_post_gps || '',
+      ghanaCardNumber: row.ghana_card_number || '',
       deliveryPickupNotes: row.delivery_pickup_notes,
       storefrontImage: row.storefront_image,
       businessPhotos: JSON.parse(row.business_photos_json || '[]'),
@@ -343,6 +362,7 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
   const users = db
     .prepare(
       `SELECT u.id, u.email, u.full_name AS fullName, u.phone, u.role,
+              u.is_main_admin AS isMainAdmin, u.created_by_admin_id AS createdByAdminId,
               u.email_verified AS emailVerified, u.account_status AS accountStatus, u.created_at AS createdAt,
               sp.business_name AS businessName
        FROM users u
@@ -350,7 +370,13 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
        ORDER BY u.created_at DESC`
     )
     .all()
-    .map((u: any) => ({ ...u, emailVerified: Boolean(u.emailVerified) }));
+    .map((u: any) => ({
+      ...u,
+      emailVerified: Boolean(u.emailVerified),
+      isMainAdmin:
+        u.role === 'admin' &&
+        (Boolean(u.isMainAdmin) || String(u.email || '').trim().toLowerCase() === SINGLE_ADMIN_EMAIL),
+    }));
 
   const products = buildAdminProductsData();
 
@@ -407,6 +433,14 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
 
   const refunds = buildRefundsData();
 
+  let mainAdminHasPassword: boolean | undefined;
+  if (req.authUser?.isMainAdmin) {
+    const me = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.authUser.id) as
+      | { password_hash: string }
+      | undefined;
+    mainAdminHasPassword = Boolean(me?.password_hash && me.password_hash.trim().length > 0);
+  }
+
   return res.json({
     overview,
     sellers,
@@ -417,6 +451,7 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     orders,
     complaints,
     refunds,
+    ...(mainAdminHasPassword !== undefined ? { mainAdminHasPassword } : {}),
   });
 });
 
@@ -631,6 +666,7 @@ adminRouter.get('/users', (_req: Request, res: Response) => {
   const users = db
     .prepare(
       `SELECT u.id, u.email, u.full_name AS fullName, u.phone, u.role,
+              u.is_main_admin AS isMainAdmin, u.created_by_admin_id AS createdByAdminId,
               u.email_verified AS emailVerified, u.account_status AS accountStatus, u.created_at AS createdAt,
               sp.business_name AS businessName
        FROM users u
@@ -638,7 +674,13 @@ adminRouter.get('/users', (_req: Request, res: Response) => {
        ORDER BY u.created_at DESC`
     )
     .all()
-    .map((u: any) => ({ ...u, emailVerified: Boolean(u.emailVerified) }));
+    .map((u: any) => ({
+      ...u,
+      emailVerified: Boolean(u.emailVerified),
+      isMainAdmin:
+        u.role === 'admin' &&
+        (Boolean(u.isMainAdmin) || String(u.email || '').trim().toLowerCase() === SINGLE_ADMIN_EMAIL),
+    }));
 
   return res.json({ users });
 });
@@ -656,14 +698,270 @@ adminRouter.patch('/users/:id/status', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'You cannot restrict or suspend your own administrator account.' });
   }
 
-  const upd = db.prepare(`UPDATE users SET account_status = ? WHERE id = ?`).run(accountStatus, targetId);
-  if (upd.changes === 0) {
+  const target = db
+    .prepare(`SELECT id, email, role, is_main_admin FROM users WHERE id = ?`)
+    .get(targetId) as
+    | { id: number; email: string; role: string; is_main_admin: number }
+    | undefined;
+
+  if (!target) {
     return res.status(404).json({ error: 'User not found.' });
   }
+
+  const targetIsMainAdmin =
+    Boolean(target.is_main_admin) || target.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL;
+  if (targetIsMainAdmin) {
+    return res.status(403).json({ error: 'The Main Administrator account cannot be modified or suspended.' });
+  }
+
+  if (target.role === 'admin') {
+    const actorIsMain =
+      Boolean(req.authUser!.isMainAdmin) ||
+      req.authUser!.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL;
+    if (!actorIsMain) {
+      return res.status(403).json({ error: 'Only the Main Administrator can modify delegated administrator accounts.' });
+    }
+  }
+
+  db.prepare(`UPDATE users SET account_status = ? WHERE id = ?`).run(accountStatus, targetId);
   if (accountStatus === 'Suspended') {
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetId);
   }
+
+  recordActivityLog({
+    actorUserId: req.authUser!.id,
+    actorEmail: req.authUser!.email,
+    actorRole: 'admin',
+    eventType: 'admin_user_status_changed',
+    summary: `Updated account status for ${target.email} (${target.role}) to ${accountStatus}`,
+    details: `User #${targetId}`,
+  });
+
   return res.json({ message: `Account status updated to ${accountStatus}.` });
+});
+
+adminRouter.post('/admins', adminSensitiveLimiter, requireMainAdmin, (req: Request, res: Response) => {
+  const fullName = sanitizeText(req.body?.fullName, 120);
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const phone = sanitizeText(req.body?.phone, 32);
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (fullName.length < 2) {
+    return res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return res.status(400).json({ error: 'Please enter a valid administrator email address.' });
+  }
+  if (email === SINGLE_ADMIN_EMAIL) {
+    return res.status(400).json({ error: 'This email is reserved for the Main Administrator.' });
+  }
+
+  const passwordCheck = validatePasswordStrength(password);
+  if (!passwordCheck.valid) {
+    return res.status(400).json({ error: passwordCheck.message });
+  }
+
+  const existing = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email) as
+    | { id: number }
+    | undefined;
+  if (existing) {
+    return res.status(409).json({
+      error: 'An account with that email address already exists. Use a dedicated email for each administrator.',
+    });
+  }
+
+  const passwordHash = hashPassword(password);
+  const result = db
+    .prepare(
+      `INSERT INTO users (
+        email, password_hash, full_name, phone, role,
+        is_main_admin, created_by_admin_id, email_verified, login_2fa_enabled, account_status
+      ) VALUES (?, ?, ?, ?, 'admin', 0, ?, 1, 0, 'Active')`
+    )
+    .run(email, passwordHash, fullName, phone || '', req.authUser!.id);
+
+  const createdId = Number(result.lastInsertRowid);
+
+  recordActivityLog({
+    actorUserId: req.authUser!.id,
+    actorEmail: req.authUser!.email,
+    actorRole: 'admin',
+    eventType: 'admin_created',
+    summary: `Main Administrator created delegated admin account: ${email}`,
+    details: `${fullName} (#${createdId})`,
+  });
+
+  return res.status(201).json({
+    message: `Delegated administrator account created for ${email}.`,
+    admin: {
+      id: createdId,
+      email,
+      fullName,
+      phone: phone || '',
+      role: 'admin',
+      isMainAdmin: false,
+      accountStatus: 'Active',
+    },
+  });
+});
+
+adminRouter.post('/admins/:id/reset-password', adminSensitiveLimiter, requireMainAdmin, (req: Request, res: Response) => {
+  const targetId = parsePositiveIntId(req.params.id);
+  if (!targetId) {
+    return res.status(400).json({ error: 'Invalid administrator ID.' });
+  }
+
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  const passwordCheck = validatePasswordStrength(newPassword);
+  if (!passwordCheck.valid) {
+    return res.status(400).json({ error: passwordCheck.message });
+  }
+
+  const target = db
+    .prepare(`SELECT id, email, full_name, role, is_main_admin FROM users WHERE id = ?`)
+    .get(targetId) as
+    | { id: number; email: string; full_name: string; role: string; is_main_admin: number }
+    | undefined;
+
+  if (!target) {
+    return res.status(404).json({ error: 'Administrator account not found.' });
+  }
+  if (target.role !== 'admin') {
+    return res.status(400).json({ error: 'Password resets here only apply to administrator accounts.' });
+  }
+
+  const targetIsMain =
+    Boolean(target.is_main_admin) ||
+    target.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL ||
+    target.id === req.authUser!.id;
+  if (targetIsMain) {
+    return res.status(403).json({ error: 'The Main Administrator password cannot be reset from this panel.' });
+  }
+
+  const passwordHash = hashPassword(newPassword);
+  db.transaction(() => {
+    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(passwordHash, targetId);
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetId);
+    db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL`).run(
+      targetId
+    );
+  })();
+
+  recordActivityLog({
+    actorUserId: req.authUser!.id,
+    actorEmail: req.authUser!.email,
+    actorRole: 'admin',
+    eventType: 'admin_password_reset',
+    summary: `Main Administrator reset password for delegated admin: ${target.email}`,
+    details: `${target.full_name} (#${targetId}) — active sessions revoked`,
+  });
+
+  return res.json({
+    message: `Password updated for ${target.email}. All previous sessions for this administrator were signed out.`,
+  });
+});
+
+adminRouter.delete('/admins/:id', adminSensitiveLimiter, requireMainAdmin, (req: Request, res: Response) => {
+  const targetId = parsePositiveIntId(req.params.id);
+  if (!targetId) {
+    return res.status(400).json({ error: 'Invalid administrator ID.' });
+  }
+
+  const target = db
+    .prepare(`SELECT id, email, full_name, role, is_main_admin FROM users WHERE id = ?`)
+    .get(targetId) as
+    | { id: number; email: string; full_name: string; role: string; is_main_admin: number }
+    | undefined;
+
+  if (!target) {
+    return res.status(404).json({ error: 'Administrator account not found.' });
+  }
+  if (target.role !== 'admin') {
+    return res.status(400).json({ error: 'Target account is not an administrator.' });
+  }
+
+  const targetIsMain =
+    Boolean(target.is_main_admin) ||
+    target.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL ||
+    target.id === req.authUser!.id;
+  if (targetIsMain) {
+    return res.status(403).json({ error: 'The Main Administrator account cannot be removed or revoked.' });
+  }
+
+  db.transaction(() => {
+    db.prepare(`UPDATE users SET role = 'buyer', is_main_admin = 0 WHERE id = ?`).run(targetId);
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetId);
+    db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL`).run(
+      targetId
+    );
+  })();
+
+  recordActivityLog({
+    actorUserId: req.authUser!.id,
+    actorEmail: req.authUser!.email,
+    actorRole: 'admin',
+    eventType: 'admin_access_revoked',
+    summary: `Main Administrator revoked admin privileges for ${target.email}`,
+    details: `${target.full_name} (#${targetId})`,
+  });
+
+  return res.json({
+    message: `Administrator privileges revoked for ${target.email}.`,
+  });
+});
+
+adminRouter.post('/account/password', adminSensitiveLimiter, requireMainAdmin, (req: Request, res: Response) => {
+  const me = db
+    .prepare(`SELECT id, email, password_hash FROM users WHERE id = ?`)
+    .get(req.authUser!.id) as { id: number; email: string; password_hash: string } | undefined;
+
+  if (!me) {
+    return res.status(404).json({ error: 'Main Administrator account not found.' });
+  }
+
+  const hasExistingPassword = Boolean(me.password_hash && me.password_hash.trim().length > 0);
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (hasExistingPassword) {
+    if (!currentPassword || !verifyPassword(currentPassword, me.password_hash)) {
+      return res.status(400).json({ error: 'Your current Main Administrator password is incorrect.' });
+    }
+  }
+
+  const passwordCheck = validatePasswordStrength(newPassword);
+  if (!passwordCheck.valid) {
+    return res.status(400).json({ error: passwordCheck.message });
+  }
+
+  const nextHash = hashPassword(newPassword);
+  const activeSessionId = req.sessionId || '';
+
+  db.transaction(() => {
+    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(nextHash, me.id);
+    db.prepare(`DELETE FROM sessions WHERE user_id = ? AND id != ?`).run(me.id, activeSessionId);
+    db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL`).run(
+      me.id
+    );
+  })();
+
+  recordActivityLog({
+    actorUserId: me.id,
+    actorEmail: me.email,
+    actorRole: 'admin',
+    eventType: 'main_admin_password_updated',
+    summary: hasExistingPassword
+      ? 'Main Administrator changed account password'
+      : 'Main Administrator set account password',
+    details: 'Other active sessions signed out',
+  });
+
+  return res.json({
+    message: hasExistingPassword
+      ? 'Main Administrator password updated. Other active sessions were signed out.'
+      : 'Main Administrator password set. You can now sign in using your email and password as well as Google.',
+    mainAdminHasPassword: true,
+  });
 });
 
 adminRouter.get('/products', (_req: Request, res: Response) => {
@@ -985,7 +1283,8 @@ adminRouter.get('/orders', (req: Request, res: Response) => {
            p.paystack_reference AS paystackReference, p.platform_fee_amount AS platformFeeAmount,
            p.seller_payout_amount AS sellerPayoutAmount,
            p.amount_reported AS amountReported, p.amount_confirmed AS amountConfirmed,
-           p.transaction_reference AS transactionReference
+           p.transaction_reference AS transactionReference,
+           p.escrow_status AS escrowStatus, p.escrow_released_at AS escrowReleasedAt
     FROM orders o
     JOIN seller_profiles sp ON sp.user_id = o.seller_id
     LEFT JOIN payments p ON p.order_id = o.id
@@ -1081,10 +1380,23 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
          VALUES (?, 'Admin Rejected', ?, 'admin', ?)`
       ).run(refundId, admin.id, adminDecisionNote);
 
-      db.prepare(`UPDATE payments SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        restoredPaymentStatus,
-        row.payment_id
-      );
+      const orderState = db
+        .prepare(`SELECT order_status FROM orders WHERE id = ?`)
+        .get(row.order_id) as { order_status: string } | undefined;
+      const restoredEscrowStatus =
+        orderState?.order_status === 'Completed'
+          ? 'Released on Delivery PIN'
+          : row.amount_confirmed !== null && Number(row.amount_confirmed) > 0
+            ? 'Held Pending Handover PIN'
+            : 'Held Pending Handover PIN';
+
+      db.prepare(
+        `UPDATE payments
+         SET status = ?,
+             escrow_status = CASE WHEN gateway_verified = 1 OR status = 'Payment Confirmed' OR ? = 'Payment Confirmed' THEN ? ELSE 'Not Funded' END,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(restoredPaymentStatus, restoredPaymentStatus, restoredEscrowStatus, row.payment_id);
 
       db.prepare(
         `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -1192,9 +1504,14 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
 
         db.prepare(
           `UPDATE payments
-           SET status = ?, paystack_refund_id = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now')
+           SET status = ?,
+               escrow_status = CASE WHEN ? = 'Refunded' THEN 'Refunded' ELSE 'Disputed / Frozen' END,
+               paystack_refund_id = ?,
+               verified_by_id = ?,
+               verified_at = datetime('now'),
+               updated_at = datetime('now')
            WHERE id = ?`
-        ).run(nextPaymentStatus, String(psRefund.id || ''), admin.id, row.payment_id);
+        ).run(nextPaymentStatus, nextPaymentStatus, String(psRefund.id || ''), admin.id, row.payment_id);
 
         db.prepare(
           `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -1289,8 +1606,14 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
     );
 
     db.prepare(
-      `UPDATE payments SET status = ?, verified_by_id = ?, verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
-    ).run(nextPayStatus, admin.id, row.payment_id);
+      `UPDATE payments
+       SET status = ?,
+           escrow_status = CASE WHEN ? = 'Refunded' THEN 'Refunded' ELSE 'Disputed / Frozen' END,
+           verified_by_id = ?,
+           verified_at = datetime('now'),
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(nextPayStatus, nextPayStatus, admin.id, row.payment_id);
 
     db.prepare(
       `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
@@ -1353,3 +1676,286 @@ adminRouter.patch('/complaints/:id', (req: Request, res: Response) => {
   if (upd.changes === 0) return res.status(404).json({ error: 'Complaint not found.' });
   return res.json({ message: 'Complaint record updated.' });
 });
+
+adminRouter.get('/content', (_req: Request, res: Response) => {
+  const faqs = db
+    .prepare(
+      `SELECT id, category, question, answer, sort_order AS sortOrder, is_published AS isPublished,
+              created_at AS createdAt, updated_at AS updatedAt
+       FROM faq_entries
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all()
+    .map((row: any) => ({ ...row, isPublished: Boolean(row.isPublished) }));
+
+  const contactSubmissions = db
+    .prepare(
+      `SELECT id, name, email, phone, subject, message, status, admin_notes AS adminNotes,
+              created_at AS createdAt, updated_at AS updatedAt
+       FROM contact_submissions
+       ORDER BY CASE status WHEN 'New' THEN 1 WHEN 'In Progress' THEN 2 ELSE 3 END, id DESC
+       LIMIT 100`
+    )
+    .all();
+
+  const reviewsModeration = db
+    .prepare(
+      `SELECT r.id, r.product_id AS productId, p.title AS productTitle,
+              sp.business_name AS sellerBusinessName,
+              u.full_name AS buyerName, r.rating, r.comment, r.seller_response AS sellerResponse,
+              COALESCE(r.is_public_hidden, 0) AS isPublicHidden,
+              COALESCE(r.admin_moderation_note, '') AS adminModerationNote,
+              r.created_at AS createdAt
+       FROM reviews r
+       JOIN users u ON u.id = r.buyer_id
+       JOIN products p ON p.id = r.product_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       ORDER BY r.created_at DESC, r.id DESC
+       LIMIT 100`
+    )
+    .all()
+    .map((r: any) => ({ ...r, isPublicHidden: Boolean(r.isPublicHidden) }));
+
+  const customDocs = db
+    .prepare(`SELECT slug, title, subtitle, sections_json AS sectionsJson, updated_at AS updatedAt FROM cms_documents`)
+    .all() as Array<{ slug: string; title: string; subtitle: string; sectionsJson: string; updatedAt: string }>;
+  const customMap = new Map(customDocs.map((d) => [d.slug, d]));
+
+  const policies = Object.values(DEFAULT_POLICIES).map((def) => {
+    const custom = customMap.get(def.slug);
+    let sections = def.sections;
+    if (custom) {
+      try {
+        const parsed = JSON.parse(custom.sectionsJson || '[]');
+        if (Array.isArray(parsed) && parsed.length > 0) sections = parsed;
+      } catch {
+        sections = def.sections;
+      }
+    }
+    return {
+      slug: def.slug,
+      title: custom?.title || def.title,
+      subtitle: custom?.subtitle || def.subtitle,
+      lastUpdated: custom?.updatedAt ? custom.updatedAt.slice(0, 10) : def.lastUpdated,
+      isCustomized: Boolean(custom),
+      sections,
+    };
+  });
+
+  const siteInfo = {
+    contactName: getPlatformSetting('support_contact_name', 'Michael Aidoo') || 'Michael Aidoo',
+    email: getPlatformSetting('support_email', SINGLE_ADMIN_EMAIL) || SINGLE_ADMIN_EMAIL,
+    phone: getPlatformSetting('support_phone', '0205283752') || '0205283752',
+    whatsappDisplay: getPlatformSetting('support_whatsapp', '+233205283752') || '+233205283752',
+    supportHours:
+      getPlatformSetting('support_hours', 'Monday – Saturday, 8:00 AM – 6:00 PM GMT') ||
+      'Monday – Saturday, 8:00 AM – 6:00 PM GMT',
+    operatingRegion:
+      getPlatformSetting('operating_region', 'Ghana (Online Multi-Vendor Marketplace)') ||
+      'Ghana (Online Multi-Vendor Marketplace)',
+    publicGatewayNotice:
+      getPlatformSetting(
+        'public_gateway_notice',
+        'Online Mobile Money (MTN MoMo, Telecel Cash, AT Money) and Card checkout is supported where active payment gateway settlement is enabled.'
+      ) || '',
+  };
+
+  return res.json({
+    faqs,
+    contactSubmissions,
+    reviewsModeration,
+    policies,
+    siteInfo,
+  });
+});
+
+adminRouter.post('/faqs', (req: Request, res: Response) => {
+  const category = sanitizeText(req.body?.category, 20).toLowerCase();
+  const question = sanitizeText(req.body?.question, 300);
+  const answer = sanitizeText(req.body?.answer, 2500);
+  const sortOrder = Number.isFinite(Number(req.body?.sortOrder)) ? Math.round(Number(req.body.sortOrder)) : 100;
+  const isPublished = req.body?.isPublished === false ? 0 : 1;
+
+  if (!['buyer', 'seller', 'payment'].includes(category)) {
+    return res.status(400).json({ error: 'FAQ category must be buyer, seller, or payment.' });
+  }
+  if (question.length < 5 || answer.length < 10) {
+    return res.status(400).json({ error: 'Enter both a clear question (min 5 chars) and answer (min 10 chars).' });
+  }
+
+  const ins = db
+    .prepare(
+      `INSERT INTO faq_entries (category, question, answer, sort_order, is_published)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(category, question, answer, sortOrder, isPublished);
+
+  return res.status(201).json({ id: Number(ins.lastInsertRowid), message: 'FAQ entry added.' });
+});
+
+adminRouter.patch('/faqs/:id', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid FAQ ID.' });
+
+  const existing = db.prepare(`SELECT * FROM faq_entries WHERE id = ?`).get(id) as Record<string, any> | undefined;
+  if (!existing) return res.status(404).json({ error: 'FAQ entry not found.' });
+
+  const category = req.body?.category !== undefined ? sanitizeText(req.body.category, 20).toLowerCase() : existing.category;
+  const question = req.body?.question !== undefined ? sanitizeText(req.body.question, 300) : existing.question;
+  const answer = req.body?.answer !== undefined ? sanitizeText(req.body.answer, 2500) : existing.answer;
+  const sortOrder =
+    req.body?.sortOrder !== undefined && Number.isFinite(Number(req.body.sortOrder))
+      ? Math.round(Number(req.body.sortOrder))
+      : Number(existing.sort_order);
+  const isPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : Number(existing.is_published);
+
+  if (!['buyer', 'seller', 'payment'].includes(category)) {
+    return res.status(400).json({ error: 'Invalid FAQ category.' });
+  }
+  if (question.length < 5 || answer.length < 10) {
+    return res.status(400).json({ error: 'Question and answer cannot be empty.' });
+  }
+
+  db.prepare(
+    `UPDATE faq_entries
+     SET category = ?, question = ?, answer = ?, sort_order = ?, is_published = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(category, question, answer, sortOrder, isPublished, id);
+
+  return res.json({ message: 'FAQ entry updated.' });
+});
+
+adminRouter.delete('/faqs/:id', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid FAQ ID.' });
+  const del = db.prepare(`DELETE FROM faq_entries WHERE id = ?`).run(id);
+  if (del.changes === 0) return res.status(404).json({ error: 'FAQ entry not found.' });
+  return res.json({ message: 'FAQ entry deleted.' });
+});
+
+adminRouter.patch('/contact-submissions/:id', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid contact submission ID.' });
+  const status = sanitizeText(req.body?.status, 30);
+  const adminNotes = sanitizeText(req.body?.adminNotes, 1000);
+  if (!['New', 'In Progress', 'Resolved'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid contact submission status.' });
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE contact_submissions SET status = ?, admin_notes = ?, updated_at = datetime('now') WHERE id = ?`
+    )
+    .run(status, adminNotes, id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Contact inquiry not found.' });
+  return res.json({ message: `Inquiry updated to ${status}.` });
+});
+
+adminRouter.patch('/reviews/:id/visibility', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid review ID.' });
+  const isPublicHidden = req.body?.isPublicHidden ? 1 : 0;
+  const note = sanitizeText(req.body?.adminModerationNote, 400);
+
+  const upd = db
+    .prepare(`UPDATE reviews SET is_public_hidden = ?, admin_moderation_note = ? WHERE id = ?`)
+    .run(isPublicHidden, note, id);
+  if (upd.changes === 0) return res.status(404).json({ error: 'Review not found.' });
+
+  recordActivityLog({
+    actorUserId: req.authUser!.id,
+    actorEmail: req.authUser!.email,
+    actorRole: 'admin',
+    eventType: 'admin_review_moderation',
+    summary: `${isPublicHidden ? 'Hidden' : 'Restored'} customer review #${id} from public display`,
+    details: note || 'Public Customer Feedback moderation',
+  });
+
+  return res.json({
+    message: isPublicHidden ? 'Review hidden from public pages.' : 'Review restored to public pages.',
+    isPublicHidden: Boolean(isPublicHidden),
+  });
+});
+
+adminRouter.put('/site-info', (req: Request, res: Response) => {
+  const contactName = sanitizeText(req.body?.contactName, 80);
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const phone = sanitizeText(req.body?.phone, 32);
+  const whatsappDisplay = sanitizeText(req.body?.whatsappDisplay, 32);
+  const supportHours = sanitizeText(req.body?.supportHours, 120);
+  const operatingRegion = sanitizeText(req.body?.operatingRegion, 120);
+  const publicGatewayNotice = sanitizeText(req.body?.publicGatewayNotice, 400);
+
+  if (contactName.length < 2) {
+    return res.status(400).json({ error: 'Support contact name is required.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid support email address.' });
+  }
+  if (phone.length < 6) {
+    return res.status(400).json({ error: 'Enter a valid support phone number.' });
+  }
+
+  setPlatformSettingValue('support_contact_name', contactName);
+  setPlatformSettingValue('support_email', email);
+  setPlatformSettingValue('support_phone', phone);
+  setPlatformSettingValue('support_whatsapp', whatsappDisplay || phone);
+  setPlatformSettingValue('support_hours', supportHours);
+  setPlatformSettingValue('operating_region', operatingRegion);
+  setPlatformSettingValue('public_gateway_notice', publicGatewayNotice);
+
+  return res.json({ message: 'Public support & contact details updated.' });
+});
+
+adminRouter.put('/policies/:slug', (req: Request, res: Response) => {
+  const slug = sanitizeText(req.params.slug, 40).toLowerCase();
+  const def = DEFAULT_POLICIES[slug];
+  if (!def) {
+    return res.status(404).json({ error: 'Invalid policy document slug.' });
+  }
+
+  const title = sanitizeText(req.body?.title, 120) || def.title;
+  const subtitle = sanitizeText(req.body?.subtitle, 300) || def.subtitle;
+  const rawSections = Array.isArray(req.body?.sections) ? req.body.sections : [];
+
+  const cleanSections = rawSections
+    .slice(0, 40)
+    .map((sec: any) => ({
+      heading: sanitizeText(sec?.heading, 180),
+      paragraphs: Array.isArray(sec?.paragraphs)
+        ? sec.paragraphs.map((p: any) => sanitizeText(p, 2000)).filter(Boolean).slice(0, 15)
+        : [],
+      bullets: Array.isArray(sec?.bullets)
+        ? sec.bullets.map((b: any) => sanitizeText(b, 500)).filter(Boolean).slice(0, 20)
+        : undefined,
+    }))
+    .filter((s: any) => s.heading && (s.paragraphs.length > 0 || (s.bullets && s.bullets.length > 0)));
+
+  if (cleanSections.length === 0) {
+    return res.status(400).json({ error: 'Policy document must contain at least one section with text.' });
+  }
+
+  db.prepare(
+    `INSERT INTO cms_documents (slug, title, subtitle, sections_json, updated_by_user_id, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(slug) DO UPDATE SET
+       title = excluded.title,
+       subtitle = excluded.subtitle,
+       sections_json = excluded.sections_json,
+       updated_by_user_id = excluded.updated_by_user_id,
+       updated_at = datetime('now')`
+  ).run(slug, title, subtitle, JSON.stringify(cleanSections), req.authUser!.id);
+
+  return res.json({ message: `${title} saved and published.` });
+});
+
+adminRouter.delete('/policies/:slug', (req: Request, res: Response) => {
+  const slug = sanitizeText(req.params.slug, 40).toLowerCase();
+  if (!DEFAULT_POLICIES[slug]) {
+    return res.status(404).json({ error: 'Invalid policy document slug.' });
+  }
+  db.prepare(`DELETE FROM cms_documents WHERE slug = ?`).run(slug);
+  return res.json({ message: 'Policy reset to default compliance wording.' });
+});
+

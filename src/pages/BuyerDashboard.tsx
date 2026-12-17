@@ -2,16 +2,21 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Heart,
   MessageSquare,
   MessageSquareWarning,
   Package,
   Send,
   Settings,
+  ShoppingCart,
   Star,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import { apiRequest, subscribeDataChanged } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { useCart } from '../context/CartContext';
+import { useWishlist } from '../context/WishlistContext';
 import type { BuyerConversation, Complaint, Order } from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
@@ -23,14 +28,17 @@ interface BuyerDashboardProps {
   onNavigate: (path: string) => void;
 }
 
-type BuyerTab = 'orders' | 'messages' | 'reviews' | 'complaints' | 'profile';
+type BuyerTab = 'orders' | 'wishlist' | 'messages' | 'reviews' | 'complaints' | 'profile';
 
 export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps) {
   const { user, refreshUser } = useAuth();
+  const { addToCart } = useCart();
+  const { items: wishlistItems, loading: loadingWishlist, removeFromWishlist } = useWishlist();
   const { greeting } = useLoginGreeting(user);
   const [tab, setTab] = useState<BuyerTab>(() => {
     const qTab = initialQuery?.get('tab');
     if (
+      qTab === 'wishlist' ||
       qTab === 'messages' ||
       qTab === 'reviews' ||
       qTab === 'complaints' ||
@@ -306,6 +314,11 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
   const tabs: Array<{ id: BuyerTab; label: string; icon: React.ReactNode }> = [
     { id: 'orders', label: 'Orders & Payments', icon: <Package className="w-4 h-4" /> },
     {
+      id: 'wishlist',
+      label: wishlistItems.length > 0 ? `Wishlist (${wishlistItems.length})` : 'Wishlist',
+      icon: <Heart className="w-4 h-4" />,
+    },
+    {
       id: 'messages',
       label: totalUnreadMessages > 0 ? `Messages (${totalUnreadMessages})` : 'Messages',
       icon: <MessageSquare className="w-4 h-4" />,
@@ -448,6 +461,19 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
                           <span className="text-[11px] text-slate-400 tabular-nums">
                             {new Date(ord.createdAt).toLocaleDateString()}
                           </span>
+                          {(ord.deliveryConfirmedAt || ord.orderStatus === 'Completed') && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              Order Received
+                            </span>
+                          )}
+                          {ord.orderStatus !== 'Completed' &&
+                            ord.orderStatus !== 'Cancelled' &&
+                            !ord.deliveryConfirmedAt &&
+                            ord.trackingStage === 'Delivered (Awaiting Buyer Confirmation)' && (
+                              <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                                Delivered — Confirm Receipt
+                              </span>
+                            )}
                         </div>
 
                         <p className="text-xs font-semibold text-slate-700 break-words">
@@ -476,6 +502,25 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
                           <span className="font-medium text-slate-700">
                             Payment: <strong className="text-[#F97316]">{ord.payment?.status || 'Not Reported'}</strong>
                           </span>
+                          {ord.payment?.escrowStatus && ord.payment.escrowStatus !== 'Not Funded' && (
+                            <>
+                              <span className="text-slate-300">|</span>
+                              <span className="font-medium text-slate-700">
+                                Escrow:{' '}
+                                <strong
+                                  className={
+                                    ord.payment.escrowStatus === 'Released on Delivery PIN'
+                                      ? 'text-emerald-700'
+                                      : ord.payment.escrowStatus === 'Disputed / Frozen'
+                                        ? 'text-red-700'
+                                        : 'text-[#0B1F3A]'
+                                  }
+                                >
+                                  {ord.payment.escrowStatus}
+                                </strong>
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -512,6 +557,142 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
                           </button>
                         )}
                       </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SAVED WISHLIST & PRICE-DROP ALERTS */}
+      {tab === 'wishlist' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 sm:px-6 py-4 border-b border-slate-200 bg-slate-50">
+            <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+              Saved Wishlist ({wishlistItems.length})
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Items saved here automatically trigger price-drop and promo notifications whenever a seller lowers the price or activates a promo.
+            </p>
+          </div>
+
+          {loadingWishlist ? (
+            <div className="p-6 text-sm text-slate-500">Loading saved items...</div>
+          ) : wishlistItems.length === 0 ? (
+            <div className="p-10 text-center space-y-3">
+              <Heart className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-sm text-slate-600">
+                You have not saved any products yet. Tap the heart icon on any product card to track price drops and promos.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigate('/shop')}
+                className="px-4 py-2 rounded-lg bg-[#0B1F3A] text-white text-xs font-semibold"
+              >
+                Browse Shop
+              </button>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {wishlistItems.map((entry) => {
+                const p = entry;
+                const effectivePrice = p.activePromo ? p.activePromo.discountedPrice : p.price;
+                const priceDropAmount = Number((entry.savedPrice - effectivePrice).toFixed(2));
+                const isUnavailable = !p.published || p.stock <= 0;
+                return (
+                  <div
+                    key={entry.wishlistId}
+                    className="p-4 sm:px-6 sm:py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors"
+                  >
+                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`/product/${p.id}`)}
+                        className="w-16 h-16 rounded-lg overflow-hidden bg-slate-100 border border-slate-200 shrink-0"
+                      >
+                        <SafeAssetImage
+                          src={p.images[0] || ''}
+                          alt={p.title}
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate(`/product/${p.id}`)}
+                            className="font-display text-sm font-bold text-[#0B1F3A] hover:text-[#F97316] text-left truncate"
+                          >
+                            {p.title}
+                          </button>
+                          {p.activePromo && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-50 border border-orange-200 text-[#EA580C] text-[10px] font-bold">
+                              <Tag className="w-3 h-3" />
+                              <span>
+                                {p.activePromo.discountPercent}% OFF · {p.activePromo.code}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-slate-600">
+                          {p.seller?.businessName || 'Verified Seller'} ·{' '}
+                          {p.stock > 0 && p.published ? `${p.stock} in stock` : 'Currently unavailable'}
+                        </p>
+
+                        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs">
+                          <span className="font-mono font-bold text-[#0B1F3A] tabular-nums">
+                            Current: GHS {effectivePrice.toFixed(2)}
+                          </span>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            Saved at: GHS {entry.savedPrice.toFixed(2)}
+                          </span>
+                          {priceDropAmount > 0 && (
+                            <span className="font-semibold text-emerald-700 tabular-nums">
+                              Price dropped GHS {priceDropAmount.toFixed(2)} since saved
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+                      <button
+                        type="button"
+                        disabled={isUnavailable}
+                        onClick={() => {
+                          const defaultVariant = [
+                            p.sizes?.[0] ? `Size: ${p.sizes[0]}` : '',
+                            p.colors?.[0] ? `Color: ${p.colors[0]}` : '',
+                            p.variations?.[0] || '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
+                          addToCart(p, 1, defaultVariant);
+                        }}
+                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-1.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-semibold whitespace-nowrap"
+                      >
+                        <ShoppingCart className="w-3.5 h-3.5" />
+                        <span>{isUnavailable ? 'Unavailable' : 'Move to Cart'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`/product/${p.id}`)}
+                        className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0B1F3A]"
+                      >
+                        View
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeFromWishlist(p.id)}
+                        aria-label={`Remove ${p.title} from wishlist`}
+                        className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-red-700 hover:border-red-200 hover:bg-red-50 text-xs font-semibold"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 );

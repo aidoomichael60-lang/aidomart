@@ -45,6 +45,7 @@ function autoEmitForMutation(url: string, method: string) {
   if (method === 'GET') return;
   if (
     url.startsWith('/api/seller') ||
+    url.startsWith('/api/promos') ||
     url.startsWith('/api/admin') ||
     url.startsWith('/api/buyer/reviews') ||
     url.startsWith('/api/orders/checkout') ||

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import { hashPassword } from './security.ts';
+import { DEFAULT_FAQS } from './cmsDefaults.ts';
 
 export const IS_SERVERLESS = Boolean(
   process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
@@ -54,6 +55,8 @@ export function initDatabase() {
       full_name TEXT NOT NULL,
       phone TEXT,
       role TEXT NOT NULL CHECK (role IN ('buyer', 'seller', 'admin')),
+      is_main_admin INTEGER NOT NULL DEFAULT 0,
+      created_by_admin_id INTEGER,
       email_verified INTEGER NOT NULL DEFAULT 0,
       login_2fa_enabled INTEGER NOT NULL DEFAULT 1,
       sound_enabled INTEGER NOT NULL DEFAULT 1,
@@ -473,9 +476,60 @@ export function initDatabase() {
       note TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS wishlist_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      saved_price REAL NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(buyer_id, product_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS faq_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL CHECK (category IN ('buyer', 'seller', 'payment')),
+      question TEXT NOT NULL,
+      answer TEXT NOT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 100,
+      is_published INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS contact_submissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'New' CHECK (status IN ('New', 'In Progress', 'Resolved')),
+      admin_notes TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS cms_documents (
+      slug TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL DEFAULT '',
+      sections_json TEXT NOT NULL DEFAULT '[]',
+      updated_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe schema migrations for existing SQLite databases
+  const userCols = (db.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!userCols.includes('is_main_admin')) {
+    db.exec(`ALTER TABLE users ADD COLUMN is_main_admin INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!userCols.includes('created_by_admin_id')) {
+    db.exec(`ALTER TABLE users ADD COLUMN created_by_admin_id INTEGER;`);
+  }
+
   const sellerProfileCols = (db.prepare(`PRAGMA table_info(seller_profiles)`).all() as Array<{ name: string }>).map(
     (c) => c.name
   );
@@ -493,6 +547,8 @@ export function initDatabase() {
     { col: 'agreement_version', def: `TEXT NOT NULL DEFAULT ''` },
     { col: 'agreement_accepted_at', def: `TEXT` },
     { col: 'agreement_accepted_ip', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'ghana_card_number', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'ghana_post_gps', def: `TEXT NOT NULL DEFAULT ''` },
   ];
   for (const { col, def } of missingSellerCols) {
     if (!sellerProfileCols.includes(col)) {
@@ -516,6 +572,18 @@ export function initDatabase() {
     { col: 'delivery_confirmed_at', def: `TEXT` },
     { col: 'processing_fee_amount', def: `REAL NOT NULL DEFAULT 0` },
     { col: 'buyer_hidden', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'rider_token_hash', def: `TEXT NOT NULL DEFAULT ''` },
+    { col: 'rider_tracking_active', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'rider_lat', def: `REAL` },
+    { col: 'rider_lng', def: `REAL` },
+    { col: 'rider_heading', def: `REAL` },
+    { col: 'rider_speed_kmh', def: `REAL` },
+    { col: 'rider_accuracy', def: `REAL` },
+    { col: 'rider_updated_at', def: `TEXT` },
+    { col: 'pickup_lat', def: `REAL` },
+    { col: 'pickup_lng', def: `REAL` },
+    { col: 'dropoff_lat', def: `REAL` },
+    { col: 'dropoff_lng', def: `REAL` },
   ];
   for (const { col, def } of missingOrderCols) {
     if (!orderCols.includes(col)) {
@@ -554,12 +622,43 @@ export function initDatabase() {
     { col: 'gateway_verified', def: `INTEGER NOT NULL DEFAULT 0` },
     { col: 'paystack_subaccount_code', def: `TEXT` },
     { col: 'paystack_refund_id', def: `TEXT` },
+    { col: 'escrow_status', def: `TEXT NOT NULL DEFAULT 'Not Funded'` },
+    { col: 'escrow_released_at', def: `TEXT` },
+    { col: 'escrow_release_trigger', def: `TEXT NOT NULL DEFAULT ''` },
   ];
   for (const { col, def } of missingPaymentCols) {
     if (!paymentCols.includes(col)) {
       db.exec(`ALTER TABLE payments ADD COLUMN ${col} ${def};`);
     }
   }
+
+  // Idempotent escrow status backfill for existing orders/payments
+  db.exec(`
+    UPDATE payments
+    SET escrow_status = 'Refunded'
+    WHERE status = 'Refunded' AND escrow_status != 'Refunded';
+
+    UPDATE payments
+    SET escrow_status = 'Disputed / Frozen'
+    WHERE status = 'Refund Pending' AND escrow_status NOT IN ('Refunded', 'Disputed / Frozen');
+
+    UPDATE payments
+    SET escrow_status = 'Released on Delivery PIN',
+        escrow_released_at = COALESCE(escrow_released_at, (SELECT o.delivery_confirmed_at FROM orders o WHERE o.id = payments.order_id), updated_at),
+        escrow_release_trigger = CASE
+          WHEN escrow_release_trigger != '' THEN escrow_release_trigger
+          ELSE COALESCE((SELECT NULLIF(o.delivery_confirmed_by, '') FROM orders o WHERE o.id = payments.order_id), 'legacy_completed')
+        END
+    WHERE (gateway_verified = 1 OR status = 'Payment Confirmed')
+      AND escrow_status IN ('Not Funded', 'Held Pending Handover PIN')
+      AND EXISTS (SELECT 1 FROM orders o WHERE o.id = payments.order_id AND o.order_status = 'Completed');
+
+    UPDATE payments
+    SET escrow_status = 'Held Pending Handover PIN'
+    WHERE (gateway_verified = 1 OR status = 'Payment Confirmed')
+      AND escrow_status = 'Not Funded'
+      AND EXISTS (SELECT 1 FROM orders o WHERE o.id = payments.order_id AND o.order_status NOT IN ('Completed', 'Cancelled'));
+  `);
 
   const productCols = (db.prepare(`PRAGMA table_info(products)`).all() as Array<{ name: string }>).map(
     (c) => c.name
@@ -572,6 +671,7 @@ export function initDatabase() {
     { col: 'moderation_updated_at', def: `TEXT` },
     { col: 'prohibited_flags_json', def: `TEXT NOT NULL DEFAULT '[]'` },
     { col: 'duplicate_of_product_id', def: `INTEGER` },
+    { col: 'quantity_tiers_json', def: `TEXT NOT NULL DEFAULT '[]'` },
   ];
   for (const { col, def } of missingProductCols) {
     if (!productCols.includes(col)) {
@@ -616,6 +716,19 @@ export function initDatabase() {
   db.exec(`UPDATE promo_codes SET seller_id = created_by_user_id WHERE seller_id IS NULL;`);
   db.exec(`UPDATE promo_codes SET updated_at = created_at WHERE updated_at = '';`);
 
+  const reviewCols = (db.prepare(`PRAGMA table_info(reviews)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  const missingReviewCols: Array<{ col: string; def: string }> = [
+    { col: 'is_public_hidden', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'admin_moderation_note', def: `TEXT NOT NULL DEFAULT ''` },
+  ];
+  for (const { col, def } of missingReviewCols) {
+    if (!reviewCols.includes(col)) {
+      db.exec(`ALTER TABLE reviews ADD COLUMN ${col} ${def};`);
+    }
+  }
+
   // Seed official marketplace categories idempotently (no fake products!)
   const defaultCategories = [
     { name: 'Accessories', slug: 'accessories', description: 'Everyday carry, bags, belts, eyewear, and lifestyle accessories.' },
@@ -659,26 +772,84 @@ export function initDatabase() {
   db.prepare(`UPDATE platform_settings SET value = 'seller' WHERE key = 'promo_creator_policy' AND value = 'buyer'`).run();
   insertSetting.run('require_login_email_otp', 'true');
   insertSetting.run('ga_measurement_id', '');
-
-  // Enforce strict single-Administrator invariant (aidoomichael60@gmail.com only)
-  db.prepare(`UPDATE users SET role = 'buyer' WHERE role = 'admin' AND LOWER(email) != ?`).run(
-    SINGLE_ADMIN_EMAIL
+  insertSetting.run('support_contact_name', 'Michael Aidoo');
+  insertSetting.run('support_email', 'aidoomichael60@gmail.com');
+  insertSetting.run('support_phone', '0205283752');
+  insertSetting.run('support_whatsapp', '+233205283752');
+  insertSetting.run('support_hours', 'Monday – Saturday, 8:00 AM – 6:00 PM GMT');
+  insertSetting.run('operating_region', 'Ghana (Online Multi-Vendor Marketplace)');
+  insertSetting.run(
+    'public_gateway_notice',
+    'Online Mobile Money (MTN MoMo, Telecel Cash, AT Money) and Card checkout is supported where active payment gateway settlement is enabled.'
   );
 
-  // Seed official Administrator account idempotently
-  const existingAdmin = db
-    .prepare(`SELECT id, role FROM users WHERE LOWER(email) = ?`)
-    .get(SINGLE_ADMIN_EMAIL) as { id: number; role: string } | undefined;
-  if (!existingAdmin) {
-    const adminPasswordHash = hashPassword('MichaelAID60@');
-    db.prepare(`
-      INSERT INTO users (email, password_hash, full_name, phone, role, email_verified, login_2fa_enabled, sound_enabled, account_status)
-      VALUES (?, ?, ?, ?, 'admin', 1, 0, 1, 'Active')
-    `).run(SINGLE_ADMIN_EMAIL, adminPasswordHash, 'Michael Aidoo', '0205283752');
-  } else if (existingAdmin.role !== 'admin') {
-    db.prepare(`UPDATE users SET role = 'admin', email_verified = 1, login_2fa_enabled = 0, account_status = 'Active' WHERE id = ?`).run(
-      existingAdmin.id
+  // Seed default FAQ entries idempotently only when faq_entries table is empty
+  const existingFaqCount = (db.prepare(`SELECT COUNT(*) AS cnt FROM faq_entries`).get() as { cnt: number }).cnt;
+  if (existingFaqCount === 0) {
+    const insertFaq = db.prepare(
+      `INSERT INTO faq_entries (category, question, answer, sort_order, is_published) VALUES (?, ?, ?, ?, 1)`
     );
+    for (const faq of DEFAULT_FAQS) {
+      insertFaq.run(faq.category, faq.question, faq.answer, faq.sortOrder);
+    }
+  } else {
+    const faqMigrations: Array<{ question: string; oldAnswer: string }> = [
+      {
+        question: 'What documents are required?',
+        oldAnswer:
+          'During onboarding inside the Seller Dashboard, sellers submit business/operating details, business or storefront photos, and supporting identification or business verification documents for private review by the AIDOOMART Administrator.',
+      },
+      {
+        question: 'Can I register without having a physical shop?',
+        oldAnswer:
+          'Yes, provided you supply a truthful operating address/dispatch location, valid identity/supporting verification documents, accurate phone/email contact details, and clear delivery or pickup arrangements for buyers.',
+      },
+      {
+        question: 'When do I receive payment?',
+        oldAnswer:
+          'Settlement timing depends on the active online payment configuration and payout subaccount verification. Once your settlement Mobile Money wallet or bank account is verified and online gateway settlement is active, your 90% seller share is routed according to the payment gateway settlement schedule.',
+      },
+    ];
+    for (const mig of faqMigrations) {
+      const targetFaq = DEFAULT_FAQS.find((f) => f.question === mig.question);
+      if (targetFaq) {
+        db.prepare(
+          `UPDATE faq_entries
+           SET answer = ?, updated_at = datetime('now')
+           WHERE question = ? AND answer = ?`
+        ).run(targetFaq.answer, mig.question, mig.oldAnswer);
+      }
+    }
+  }
+
+  // Only the designated Main Administrator holds is_main_admin = 1; delegated sub-admins keep role = 'admin'
+  db.prepare(`UPDATE users SET is_main_admin = 0 WHERE LOWER(email) != ?`).run(SINGLE_ADMIN_EMAIL);
+
+  // Seed official Main Administrator account idempotently
+  const envAdminPassword = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
+  const existingAdmin = db
+    .prepare(`SELECT id, role, password_hash, is_main_admin FROM users WHERE LOWER(email) = ?`)
+    .get(SINGLE_ADMIN_EMAIL) as
+    | { id: number; role: string; password_hash: string; is_main_admin: number }
+    | undefined;
+  if (!existingAdmin) {
+    const adminPasswordHash = envAdminPassword.length >= 8 ? hashPassword(envAdminPassword) : '';
+    db.prepare(`
+      INSERT INTO users (email, password_hash, full_name, phone, role, is_main_admin, email_verified, login_2fa_enabled, sound_enabled, account_status)
+      VALUES (?, ?, ?, ?, 'admin', 1, 1, 0, 1, 'Active')
+    `).run(SINGLE_ADMIN_EMAIL, adminPasswordHash, 'Michael Aidoo', '0205283752');
+  } else {
+    if (existingAdmin.role !== 'admin' || !existingAdmin.is_main_admin) {
+      db.prepare(
+        `UPDATE users SET role = 'admin', is_main_admin = 1, email_verified = 1, login_2fa_enabled = 0, account_status = 'Active' WHERE id = ?`
+      ).run(existingAdmin.id);
+    }
+    if (!existingAdmin.password_hash && envAdminPassword.length >= 8) {
+      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+        hashPassword(envAdminPassword),
+        existingAdmin.id
+      );
+    }
   }
 }
 

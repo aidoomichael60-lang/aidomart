@@ -1,9 +1,60 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { db, recordActivityLog } from '../db.ts';
+import { db, createNotification, recordActivityLog } from '../db.ts';
 import { parsePositiveIntId, sanitizeText } from '../security.ts';
 import { requireAuth } from '../middleware.ts';
 import { computePromotionStatus } from '../promoEngine.ts';
+
+function notifyWishlistedBuyersForActivePromo(params: {
+  sellerId: number;
+  code: string;
+  discountPercent: number;
+  appliesTo: string;
+  selectedProductIds?: number[];
+  startsAt: string;
+  expiresAt: string;
+}) {
+  const status = computePromotionStatus({
+    starts_at: params.startsAt,
+    expires_at: params.expiresAt,
+    manually_ended: 0,
+  });
+  if (status !== 'Active') return;
+
+  const rows = db
+    .prepare(
+      `SELECT wi.buyer_id, wi.product_id, p.title
+       FROM wishlist_items wi
+       JOIN products p ON p.id = wi.product_id
+       WHERE p.seller_id = ? AND p.published = 1 AND p.moderated_reason IS NULL`
+    )
+    .all(params.sellerId) as Array<{ buyer_id: number; product_id: number; title: string }>;
+
+  const targetSet =
+    params.appliesTo === 'selected' && Array.isArray(params.selectedProductIds)
+      ? new Set(params.selectedProductIds)
+      : null;
+
+  const byBuyer = new Map<number, Array<{ productId: number; title: string }>>();
+  for (const r of rows) {
+    if (targetSet && !targetSet.has(Number(r.product_id))) continue;
+    const list = byBuyer.get(r.buyer_id) || [];
+    list.push({ productId: Number(r.product_id), title: String(r.title) });
+    byBuyer.set(r.buyer_id, list);
+  }
+
+  for (const [buyerId, items] of byBuyer.entries()) {
+    const first = items[0];
+    const extraCount = items.length > 1 ? ` and ${items.length - 1} other saved item${items.length > 2 ? 's' : ''}` : '';
+    createNotification({
+      userId: buyerId,
+      title: `Promo Alert: ${params.discountPercent}% OFF (${params.code})`,
+      message: `Your saved item "${first.title}"${extraCount} is now ${params.discountPercent}% off with code ${params.code}!`,
+      link: `/product/${first.productId}`,
+      type: 'promo_alert',
+    });
+  }
+}
 
 export const promosRouter = Router();
 
@@ -266,6 +317,16 @@ promosRouter.post('/', (req: Request, res: Response) => {
     details: `${appliesTo === 'all' ? 'All products' : `${selectedProductIds.length} selected product(s)`}${firstTimeOnly ? ' · First-time customers' : ''}`,
   });
 
+  notifyWishlistedBuyersForActivePromo({
+    sellerId: user.id,
+    code,
+    discountPercent: Number(discountPercent.toFixed(2)),
+    appliesTo,
+    selectedProductIds,
+    startsAt: startsAt.toISOString(),
+    expiresAt: expiresAt.toISOString(),
+  });
+
   return res.status(201).json({
     id: newPromoId,
     message: `Promotion "${title}" (${code} — ${discountPercent}% off) created.`,
@@ -488,6 +549,25 @@ promosRouter.patch('/:id/reactivate', (req: Request, res: Response) => {
        VALUES (?, ?, 'Reactivated', ?, ?)`
     ).run(id, user.id, promo.expires_at, promo.expires_at);
   })();
+
+  const targetRows =
+    promo.applies_to === 'selected'
+      ? (
+          db
+            .prepare(`SELECT product_id FROM promo_code_products WHERE promo_code_id = ?`)
+            .all(id) as Array<{ product_id: number }>
+        ).map((r) => Number(r.product_id))
+      : [];
+
+  notifyWishlistedBuyersForActivePromo({
+    sellerId: ownerId,
+    code: String(promo.code),
+    discountPercent: Number(promo.discount_percent),
+    appliesTo: promo.applies_to === 'selected' ? 'selected' : 'all',
+    selectedProductIds: targetRows,
+    startsAt: String(promo.starts_at),
+    expiresAt: String(promo.expires_at),
+  });
 
   return res.json({ message: `Promo code ${promo.code} has been reactivated.` });
 });

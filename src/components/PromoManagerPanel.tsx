@@ -9,11 +9,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, emitDataChanged } from '../lib/api';
 import type { Product, PromoCode } from '../types/marketplace';
+import { WhatsAppIcon, buildWhatsAppShareMessageUrl } from './WhatsAppIcon';
 
 interface PromoManagerPanelProps {
   sellerProducts: Product[];
+  sellerUserId?: number;
+  sellerBusinessName?: string;
 }
 
 const CAMPAIGN_TYPES = [
@@ -34,7 +37,11 @@ function toDatetimeLocalValue(isoOrDate: string | Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
+export function PromoManagerPanel({
+  sellerProducts,
+  sellerUserId,
+  sellerBusinessName,
+}: PromoManagerPanelProps) {
   const [promos, setPromos] = useState<PromoCode[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -154,6 +161,7 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
 
       setMessage(res.message);
       resetForm();
+      emitDataChanged('marketplace');
       await loadPromos();
     } catch (err: any) {
       setError(err?.message || 'Could not save promotion.');
@@ -170,6 +178,7 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
         method: 'PATCH',
       });
       setMessage(res.message);
+      emitDataChanged('marketplace');
       await loadPromos();
     } catch (err: any) {
       setError(err?.message || 'Could not deactivate promotion.');
@@ -184,6 +193,7 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
         method: 'PATCH',
       });
       setMessage(res.message);
+      emitDataChanged('marketplace');
       await loadPromos();
     } catch (err: any) {
       setError(err?.message || 'Could not reactivate promotion.');
@@ -202,6 +212,7 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
       setMessage(res.message);
       setExtendTargetId(null);
       setExtendDate('');
+      emitDataChanged('marketplace');
       await loadPromos();
     } catch (err: any) {
       setError(err?.message || 'Could not extend expiry.');
@@ -224,7 +235,7 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
               {editingId ? 'Edit Store Promotion' : 'Create Store Promotion & Discount Code'}
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Promotions only apply when buyers enter your promotional code at checkout. Choose whether a code applies to all your products or only selected items, set start and expiry dates, and optionally restrict offers to first-time customers.
+              Active promotions automatically display a percentage discount tag and savings preview on your eligible products so buyers notice deals immediately, and redeem when buyers apply your code at checkout.
             </p>
           </div>
           <Tag className="w-5 h-5 text-[#F97316] shrink-0" />
@@ -528,6 +539,21 @@ export function PromoManagerPanel({ sellerProducts }: PromoManagerPanelProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {p.effectiveStatus === 'Active' && (
+                      <a
+                        href={buildWhatsAppShareMessageUrl(
+                          `Shop ${sellerBusinessName || 'our store'} on AIDOOMART! Use promo code ${p.code} for ${p.discountPercent}% OFF (${p.title || 'Special Offer'}): ${window.location.origin}${
+                            sellerUserId ? `/seller/${sellerUserId}` : '/shop'
+                          }`
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-xs font-semibold text-emerald-800"
+                      >
+                        <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                        <span>Share</span>
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={() => startEdit(p)}

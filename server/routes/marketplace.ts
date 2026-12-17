@@ -1,20 +1,62 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { db } from '../db.ts';
-import { createRateLimiter, parsePositiveIntId, sanitizeText } from '../security.ts';
+import { db, createNotification, recordActivityLog, SINGLE_ADMIN_EMAIL } from '../db.ts';
 import {
+  createRateLimiter,
+  escapeHtml,
+  hashToken,
+  parsePositiveIntId,
+  safeTimingEqual,
+  sanitizeText,
+} from '../security.ts';
+import {
+  attachActivePromosToProducts,
   evaluateCartPromotions,
   hasActivePromotionsForCart,
   normalizePromoCodesInput,
+  parseQuantityTiersJson,
 } from '../promoEngine.ts';
-import { isPaystackConfigured } from '../paystack.ts';
+import { isPaystackConfigured, isPaystackTestMode, PLATFORM_FEE_PERCENT } from '../paystack.ts';
+import { getPlatformSetting } from '../middleware.ts';
+import { sendTransactionalEmail } from '../email.ts';
+import { CMS_POLICY_SLUGS, DEFAULT_POLICIES } from '../cmsDefaults.ts';
+import {
+  fetchOsrmDrivingRoute,
+  isValidLatLng,
+  quantizePublicCoordinate,
+  resolveOrderCoordinatesSync,
+} from '../geo.ts';
 
 export const marketplaceRouter = Router();
+
+const contactFormLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 5,
+  prefix: 'public_contact',
+});
 
 const publicLookupLimiter = createRateLimiter({
   windowMs: 10 * 60 * 1000,
   maxAttempts: 40,
   prefix: 'public_lookup',
+});
+
+const liveTrackLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 300,
+  prefix: 'live_track',
+});
+
+const riderLocationLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxAttempts: 240,
+  prefix: 'rider_gps',
+});
+
+const riderPinLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 12,
+  prefix: 'rider_pin',
 });
 
 function formatProductRow(row: Record<string, any>) {
@@ -31,6 +73,7 @@ function formatProductRow(row: Record<string, any>) {
     sizes: JSON.parse(row.sizes_json || '[]'),
     colors: JSON.parse(row.colors_json || '[]'),
     variations: JSON.parse(row.variations_json || '[]'),
+    quantityTiers: parseQuantityTiersJson(row.quantity_tiers_json),
     images: JSON.parse(row.images_json || '[]'),
     published: Boolean(row.published),
     moderatedReason: row.moderated_reason,
@@ -96,9 +139,11 @@ marketplaceRouter.get('/home', (_req: Request, res: Response) => {
     )
     .all();
 
-  const featuredProducts = (
-    db.prepare(`${PRODUCT_BASE_SELECT} ORDER BY p.created_at DESC LIMIT 12`).all() as Record<string, any>[]
-  ).map(formatProductRow);
+  const featuredProducts = attachActivePromosToProducts(
+    (
+      db.prepare(`${PRODUCT_BASE_SELECT} ORDER BY p.created_at DESC LIMIT 12`).all() as Record<string, any>[]
+    ).map(formatProductRow)
+  );
 
   const approvedSellers = db
     .prepare(
@@ -126,9 +171,9 @@ marketplaceRouter.get('/home', (_req: Request, res: Response) => {
       productCount: Number(s.productCount || 0),
     }));
 
-  const promotions = db
+  const rawPromotions = db
     .prepare(
-      `SELECT pr.*, sp.business_name AS sellerBusinessName, p.title AS productTitle
+      `SELECT pr.*, sp.business_name AS sellerBusinessName, p.title AS productTitle, p.price AS productPrice
        FROM seller_promotions pr
        JOIN seller_profiles sp ON sp.user_id = pr.seller_id
        LEFT JOIN products p ON p.id = pr.product_id
@@ -138,7 +183,22 @@ marketplaceRouter.get('/home', (_req: Request, res: Response) => {
        ORDER BY pr.created_at DESC
        LIMIT 6`
     )
-    .all();
+    .all() as Record<string, any>[];
+
+  const promoEnriched = attachActivePromosToProducts(
+    rawPromotions.map((pr) => ({
+      id: Number(pr.product_id || 0),
+      sellerId: Number(pr.seller_id),
+      price: Number(pr.productPrice || 100),
+      _rawPromo: pr,
+    }))
+  );
+
+  const promotions = promoEnriched.map((item) => ({
+    ...item._rawPromo,
+    discountPercent: item.activePromo?.discountPercent ?? null,
+    promoCode: item.activePromo?.code ?? null,
+  }));
 
   return res.json({
     categories,
@@ -461,12 +521,16 @@ marketplaceRouter.get('/products', (req: Request, res: Response) => {
   }
 
   const rows = db.prepare(sql).all(...params) as Record<string, any>[];
-  const products = rows.map(formatProductRow);
+  const products = attachActivePromosToProducts(rows.map(formatProductRow));
 
   if (q && products.length === 0) {
     const altLimit = limit > 0 ? Math.min(limit, 8) : 8;
     const { suggestions, suggestionBasis } = findRelevantAlternatives(q, category, sellerId, altLimit);
-    return res.json({ products, suggestions, suggestionBasis });
+    return res.json({
+      products,
+      suggestions: attachActivePromosToProducts(suggestions),
+      suggestionBasis,
+    });
   }
 
   return res.json({ products, suggestions: [], suggestionBasis: null });
@@ -568,6 +632,7 @@ marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
        FROM reviews r
        JOIN users u ON u.id = r.buyer_id
        WHERE r.product_id = ?
+         AND COALESCE(r.is_public_hidden, 0) = 0
        ORDER BY r.created_at DESC`
     )
     .all(id);
@@ -591,8 +656,10 @@ marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
     eligibleOrderId = eligible?.id ?? null;
   }
 
+  const [enrichedProduct] = attachActivePromosToProducts([formatProductRow(row)]);
+
   return res.json({
-    product: formatProductRow(row),
+    product: enrichedProduct,
     reviews,
     eligibleOrderId,
   });
@@ -683,6 +750,7 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
       `SELECT sp.id, sp.user_id, sp.business_name, sp.email, sp.phone, sp.description,
               sp.categories_json, sp.location_city, sp.delivery_pickup_notes,
               sp.storefront_image, sp.business_photos_json, sp.verified_badge,
+              sp.physical_inspection_conducted, sp.physical_inspection_date,
               sp.momo_enabled, sp.bank_enabled, sp.paystack_subaccount_code, sp.agreement_accepted, sp.created_at
        FROM seller_profiles sp
        JOIN users u ON u.id = sp.user_id
@@ -694,12 +762,65 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
     return res.status(404).json({ error: 'Seller storefront not found or not currently active.' });
   }
 
-  const products = (
-    db.prepare(`${PRODUCT_BASE_SELECT} AND p.seller_id = ? ORDER BY p.created_at DESC`).all(sellerUserId) as Record<
-      string,
-      any
-    >[]
-  ).map(formatProductRow);
+  const products = attachActivePromosToProducts(
+    (
+      db.prepare(`${PRODUCT_BASE_SELECT} AND p.seller_id = ? ORDER BY p.created_at DESC`).all(sellerUserId) as Record<
+        string,
+        any
+      >[]
+    ).map(formatProductRow)
+  );
+
+  const orderStats = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS totalOrders,
+         SUM(CASE WHEN order_status = 'Completed' THEN 1 ELSE 0 END) AS completedOrders,
+         SUM(CASE WHEN order_status != 'Cancelled' THEN 1 ELSE 0 END) AS nonCancelledOrders,
+         SUM(CASE WHEN order_status = 'Completed' AND delivery_confirmed_by IN ('seller_pin', 'buyer') THEN 1 ELSE 0 END) AS pinVerifiedOrders
+       FROM orders
+       WHERE seller_id = ?`
+    )
+    .get(sellerUserId) as Record<string, any> | undefined;
+
+  const openRefundDisputes = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM refund_requests
+         WHERE seller_id = ? AND stage NOT IN ('Refunded', 'Admin Rejected', 'Cancelled')`
+      )
+      .get(sellerUserId) as { cnt: number }
+  ).cnt;
+
+  const openComplaints = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM complaints
+         WHERE target_seller_id = ? AND status NOT IN ('Resolved', 'Closed')`
+      )
+      .get(sellerUserId) as { cnt: number }
+  ).cnt;
+
+  const ratingStats = db
+    .prepare(
+      `SELECT AVG(r.rating) AS avgRating, COUNT(*) AS reviewCount
+       FROM reviews r
+       JOIN products p ON p.id = r.product_id
+       WHERE p.seller_id = ? AND COALESCE(r.is_public_hidden, 0) = 0`
+    )
+    .get(sellerUserId) as { avgRating: number | null; reviewCount: number } | undefined;
+
+  const completedOrdersCount = Number(orderStats?.completedOrders || 0);
+  const nonCancelledOrdersCount = Number(orderStats?.nonCancelledOrders || 0);
+  const deliverySuccessRate =
+    nonCancelledOrdersCount > 0
+      ? Number(((completedOrdersCount / nonCancelledOrdersCount) * 100).toFixed(0))
+      : null;
+  const paystackEnabled = Boolean(
+    isPaystackConfigured() && sp.paystack_subaccount_code && sp.agreement_accepted
+  );
 
   return res.json({
     seller: {
@@ -717,8 +838,24 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
       verifiedBadge: Boolean(sp.verified_badge),
       momoEnabled: Boolean(sp.momo_enabled),
       bankEnabled: Boolean(sp.bank_enabled),
-      paystackEnabled: Boolean(isPaystackConfigured() && sp.paystack_subaccount_code && sp.agreement_accepted),
+      paystackEnabled,
       createdAt: sp.created_at,
+      trustMetrics: {
+        verifiedBadge: Boolean(sp.verified_badge),
+        physicalInspectionConducted: Boolean(sp.physical_inspection_conducted),
+        physicalInspectionDate: sp.physical_inspection_date || null,
+        paystackEnabled,
+        completedOrdersCount,
+        pinVerifiedOrdersCount: Number(orderStats?.pinVerifiedOrders || 0),
+        deliverySuccessRate,
+        unresolvedDisputesCount: Number(openRefundDisputes || 0) + Number(openComplaints || 0),
+        avgRating:
+          ratingStats?.avgRating !== null && ratingStats?.avgRating !== undefined
+            ? Number(Number(ratingStats.avgRating).toFixed(1))
+            : null,
+        reviewCount: Number(ratingStats?.reviewCount || 0),
+        memberSince: sp.created_at,
+      },
     },
     products,
   });
@@ -729,6 +866,51 @@ marketplaceRouter.post('/promo/availability', (req: Request, res: Response) => {
   const productIds = rawIds.map((v: any) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0);
   const hasAvailablePromo = hasActivePromotionsForCart(productIds, req.authUser?.id ?? null);
   return res.json({ hasAvailablePromo });
+});
+
+marketplaceRouter.post('/pricing/evaluate', publicLookupLimiter, (req: Request, res: Response) => {
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (rawItems.length === 0) {
+    return res.json({
+      appliedPromos: [],
+      items: [],
+      subtotalAmount: 0,
+      discountAmount: 0,
+      finalTotalAmount: 0,
+    });
+  }
+  const codes = normalizePromoCodesInput(req.body?.codes, req.body?.code);
+  try {
+    const evaluation = evaluateCartPromotions({
+      items: rawItems,
+      promoCodes: codes,
+      buyerId: req.authUser?.id ?? null,
+      requireStock: false,
+    });
+    return res.json({
+      appliedPromos: evaluation.appliedPromos,
+      items: evaluation.items.map((it) => ({
+        productId: it.productId,
+        title: it.title,
+        quantity: it.quantity,
+        unitPrice: it.unitPrice,
+        originalLineTotal: it.originalLineTotal,
+        appliedPromoCode: it.appliedPromoCode,
+        appliedPromoTitle: it.appliedPromoTitle,
+        discountSource: it.discountSource,
+        discountPercent: it.discountPercent,
+        discountAmount: it.discountAmount,
+        finalLineTotal: it.finalLineTotal,
+      })),
+      subtotalAmount: evaluation.subtotalAmount,
+      discountAmount: evaluation.totalDiscountAmount,
+      finalTotalAmount: evaluation.finalTotalAmount,
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err?.message || 'Could not calculate cart discounts.',
+    });
+  }
 });
 
 marketplaceRouter.post('/promo/validate', publicLookupLimiter, (req: Request, res: Response) => {
@@ -766,6 +948,7 @@ marketplaceRouter.post('/promo/validate', publicLookupLimiter, (req: Request, re
         originalLineTotal: it.originalLineTotal,
         appliedPromoCode: it.appliedPromoCode,
         appliedPromoTitle: it.appliedPromoTitle,
+        discountSource: it.discountSource,
         discountPercent: it.discountPercent,
         discountAmount: it.discountAmount,
         finalLineTotal: it.finalLineTotal,
@@ -781,7 +964,7 @@ marketplaceRouter.post('/promo/validate', publicLookupLimiter, (req: Request, re
   }
 });
 
-marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, res: Response) => {
+marketplaceRouter.get('/track/:reference', liveTrackLimiter, (req: Request, res: Response) => {
   const ref = sanitizeText(req.params.reference, 40).toUpperCase();
   if (!ref) {
     return res.status(400).json({ error: 'Please enter a valid order tracking code.' });
@@ -789,14 +972,17 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
 
   const order = db
     .prepare(
-      `SELECT o.id, o.order_reference, o.fulfillment_method, o.order_status,
-              o.tracking_stage, o.tracking_location, o.tracking_note,
+      `SELECT o.id, o.order_reference, o.buyer_id, o.seller_id, o.fulfillment_method, o.order_status,
+              o.delivery_address, o.tracking_stage, o.tracking_location, o.tracking_note,
               o.estimated_delivery, o.courier_contact, o.courier_name, o.waybill_number,
               o.delivery_confirmed_by, o.delivery_confirmed_at,
+              o.rider_tracking_active, o.rider_lat, o.rider_lng, o.rider_heading,
+              o.rider_speed_kmh, o.rider_updated_at,
+              o.pickup_lat, o.pickup_lng, o.dropoff_lat, o.dropoff_lng,
               o.created_at, o.updated_at,
               sp.user_id AS seller_user_id, sp.business_name AS seller_business_name,
               sp.verified_badge AS seller_verified_badge, sp.location_city AS seller_location_city,
-              sp.phone AS seller_phone,
+              sp.physical_address AS seller_physical_address, sp.phone AS seller_phone,
               p.status AS payment_status
        FROM orders o
        JOIN seller_profiles sp ON sp.user_id = o.seller_id
@@ -830,6 +1016,40 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
     )
     .all(order.id);
 
+  const fallbackCoords = resolveOrderCoordinatesSync(
+    order.seller_location_city || order.seller_physical_address || '',
+    order.fulfillment_method === 'Pickup'
+      ? order.seller_location_city || order.seller_physical_address || ''
+      : order.delivery_address || order.tracking_location || ''
+  );
+
+  const pickupLat =
+    order.pickup_lat !== null && order.pickup_lat !== undefined
+      ? Number(order.pickup_lat)
+      : fallbackCoords.pickupLat;
+  const pickupLng =
+    order.pickup_lng !== null && order.pickup_lng !== undefined
+      ? Number(order.pickup_lng)
+      : fallbackCoords.pickupLng;
+  const rawDropoffLat =
+    order.dropoff_lat !== null && order.dropoff_lat !== undefined
+      ? Number(order.dropoff_lat)
+      : fallbackCoords.dropoffLat;
+  const rawDropoffLng =
+    order.dropoff_lng !== null && order.dropoff_lng !== undefined
+      ? Number(order.dropoff_lng)
+      : fallbackCoords.dropoffLng;
+
+  const isAuthorizedViewer = Boolean(
+    req.authUser &&
+      (req.authUser.id === order.buyer_id ||
+        req.authUser.id === order.seller_id ||
+        req.authUser.role === 'admin')
+  );
+  const publicDropoff = isAuthorizedViewer
+    ? { lat: rawDropoffLat, lng: rawDropoffLng }
+    : quantizePublicCoordinate(rawDropoffLat, rawDropoffLng);
+
   return res.json({
     tracking: {
       orderReference: order.order_reference,
@@ -845,6 +1065,24 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
       waybillNumber: order.waybill_number || '',
       deliveryConfirmedBy: order.delivery_confirmed_by || '',
       deliveryConfirmedAt: order.delivery_confirmed_at || null,
+      riderTrackingActive: Boolean(order.rider_tracking_active),
+      riderLat:
+        order.rider_lat !== null && order.rider_lat !== undefined ? Number(order.rider_lat) : null,
+      riderLng:
+        order.rider_lng !== null && order.rider_lng !== undefined ? Number(order.rider_lng) : null,
+      riderHeading:
+        order.rider_heading !== null && order.rider_heading !== undefined
+          ? Number(order.rider_heading)
+          : null,
+      riderSpeedKmh:
+        order.rider_speed_kmh !== null && order.rider_speed_kmh !== undefined
+          ? Number(order.rider_speed_kmh)
+          : null,
+      riderUpdatedAt: order.rider_updated_at || null,
+      pickupLat,
+      pickupLng,
+      dropoffLat: publicDropoff.lat,
+      dropoffLng: publicDropoff.lng,
       createdAt: order.created_at,
       updatedAt: order.updated_at,
       seller: {
@@ -859,3 +1097,659 @@ marketplaceRouter.get('/track/:reference', publicLookupLimiter, (req: Request, r
     },
   });
 });
+
+marketplaceRouter.get('/route', liveTrackLimiter, async (req: Request, res: Response) => {
+  const fromLat = Number(req.query.fromLat);
+  const fromLng = Number(req.query.fromLng);
+  const toLat = Number(req.query.toLat);
+  const toLng = Number(req.query.toLng);
+
+  if (!isValidLatLng(fromLat, fromLng) || !isValidLatLng(toLat, toLng)) {
+    return res.status(400).json({ error: 'Invalid route coordinates.' });
+  }
+
+  const route = await fetchOsrmDrivingRoute(fromLat, fromLng, toLat, toLng);
+  return res.json({ route });
+});
+
+function lookupActiveRiderTrip(rawToken: unknown) {
+  const token = sanitizeText(rawToken, 160);
+  if (!token || token.length < 16) return null;
+  const tokenHash = hashToken(token);
+  return db
+    .prepare(
+      `SELECT o.*, sp.business_name AS seller_business_name, sp.location_city AS seller_location_city,
+              sp.phone AS seller_phone
+       FROM orders o
+       JOIN seller_profiles sp ON sp.user_id = o.seller_id
+       WHERE o.rider_token_hash = ? AND o.rider_token_hash != ''`
+    )
+    .get(tokenHash) as Record<string, any> | undefined;
+}
+
+marketplaceRouter.get('/rider-trip', liveTrackLimiter, (req: Request, res: Response) => {
+  const order = lookupActiveRiderTrip(req.query.token);
+  if (!order) {
+    return res.status(404).json({
+      error: 'This rider GPS link is invalid, expired, or has already been completed.',
+    });
+  }
+
+  const fallbackCoords = resolveOrderCoordinatesSync(
+    order.seller_location_city || '',
+    order.delivery_address || order.tracking_location || ''
+  );
+  const buyerFirstName = String(order.buyer_name || 'Customer').trim().split(/\s+/)[0] || 'Customer';
+
+  return res.json({
+    trip: {
+      orderReference: order.order_reference,
+      sellerBusinessName: order.seller_business_name,
+      sellerLocationCity: order.seller_location_city || '',
+      sellerPhone: order.seller_phone || '',
+      fulfillmentMethod: order.fulfillment_method,
+      buyerFirstName,
+      buyerPhone: order.buyer_phone || '',
+      deliveryAddress: order.delivery_address || '',
+      deliveryNotes: order.delivery_notes || '',
+      orderStatus: order.order_status,
+      trackingStage: order.tracking_stage || 'Order Placed',
+      courierName: order.courier_name || '',
+      waybillNumber: order.waybill_number || '',
+      riderTrackingActive: Boolean(order.rider_tracking_active),
+      riderLat:
+        order.rider_lat !== null && order.rider_lat !== undefined ? Number(order.rider_lat) : null,
+      riderLng:
+        order.rider_lng !== null && order.rider_lng !== undefined ? Number(order.rider_lng) : null,
+      riderHeading:
+        order.rider_heading !== null && order.rider_heading !== undefined
+          ? Number(order.rider_heading)
+          : null,
+      riderSpeedKmh:
+        order.rider_speed_kmh !== null && order.rider_speed_kmh !== undefined
+          ? Number(order.rider_speed_kmh)
+          : null,
+      riderUpdatedAt: order.rider_updated_at || null,
+      pickupLat: order.pickup_lat ?? fallbackCoords.pickupLat,
+      pickupLng: order.pickup_lng ?? fallbackCoords.pickupLng,
+      dropoffLat: order.dropoff_lat ?? fallbackCoords.dropoffLat,
+      dropoffLng: order.dropoff_lng ?? fallbackCoords.dropoffLng,
+      hasDeliveryPin: Boolean(order.delivery_pin),
+      deliveryConfirmedAt: order.delivery_confirmed_at || null,
+    },
+  });
+});
+
+marketplaceRouter.post('/rider-trip/location', riderLocationLimiter, (req: Request, res: Response) => {
+  const order = lookupActiveRiderTrip(req.body?.token);
+  if (!order) {
+    return res.status(404).json({ error: 'This rider GPS link is invalid or expired.' });
+  }
+  if (order.order_status === 'Cancelled' || order.order_status === 'Completed') {
+    return res.status(409).json({
+      error: `This order is already marked ${order.order_status}. Live GPS sharing has ended.`,
+    });
+  }
+
+  const action = sanitizeText(req.body?.action, 32) || 'update';
+  if (!['start', 'update', 'stop', 'mark_delivered'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid rider trip action.' });
+  }
+
+  if (action === 'stop') {
+    db.prepare(
+      `UPDATE orders SET rider_tracking_active = 0, updated_at = datetime('now') WHERE id = ?`
+    ).run(order.id);
+    return res.json({
+      ok: true,
+      riderTrackingActive: false,
+      trackingStage: order.tracking_stage,
+      message: 'Live GPS location sharing paused.',
+    });
+  }
+
+  if (action === 'mark_delivered') {
+    const nextStage = 'Delivered (Awaiting Buyer Confirmation)';
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE orders
+         SET tracking_stage = ?, rider_tracking_active = 0, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(nextStage, order.id);
+
+      db.prepare(
+        `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        order.id,
+        nextStage,
+        order.delivery_address || order.tracking_location || 'Customer Drop-off',
+        'Dispatch rider marked parcel delivered — awaiting buyer receipt confirmation or 6-digit Handover PIN.',
+        order.courier_name || 'Dispatch Rider',
+        order.waybill_number || '',
+        order.seller_id
+      );
+
+      createNotification({
+        userId: order.buyer_id,
+        title: `Confirm Order ${order.order_reference} Received`,
+        message: `Your rider marked order ${order.order_reference} delivered. Tap to confirm if received safely.`,
+        link: `/buyer-dashboard/orders/${order.id}`,
+        type: 'order_update',
+      });
+    })();
+
+    return res.json({
+      ok: true,
+      riderTrackingActive: false,
+      trackingStage: nextStage,
+      message: 'Marked as Delivered (Awaiting Buyer Confirmation). Buyer has been notified.',
+    });
+  }
+
+  const lat = Number(req.body?.lat);
+  const lng = Number(req.body?.lng);
+  if (!isValidLatLng(lat, lng)) {
+    return res.status(400).json({ error: 'Valid GPS latitude and longitude are required.' });
+  }
+
+  const rawHeading = req.body?.heading;
+  const heading =
+    rawHeading !== undefined && rawHeading !== null && Number.isFinite(Number(rawHeading))
+      ? ((Number(rawHeading) % 360) + 360) % 360
+      : order.rider_heading ?? 0;
+
+  const rawSpeed = req.body?.speedKmh;
+  const speedKmh =
+    rawSpeed !== undefined && rawSpeed !== null && Number.isFinite(Number(rawSpeed))
+      ? Math.max(0, Math.min(220, Number(Number(rawSpeed).toFixed(1))))
+      : 0;
+
+  const rawAcc = req.body?.accuracy;
+  const accuracy =
+    rawAcc !== undefined && rawAcc !== null && Number.isFinite(Number(rawAcc))
+      ? Math.max(0, Math.min(5000, Math.round(Number(rawAcc))))
+      : null;
+
+  const shouldPromoteToOutForDelivery =
+    action === 'start' &&
+    ![
+      'Out for Delivery',
+      'Dispatched / In Transit',
+      'Delivered (Awaiting Buyer Confirmation)',
+      'Delivered / Completed',
+    ].includes(order.tracking_stage || '');
+
+  const nextStage = shouldPromoteToOutForDelivery
+    ? 'Out for Delivery'
+    : order.tracking_stage || 'Out for Delivery';
+
+  const nowIso = new Date().toISOString();
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE orders
+       SET rider_tracking_active = 1,
+           rider_lat = ?,
+           rider_lng = ?,
+           rider_heading = ?,
+           rider_speed_kmh = ?,
+           rider_accuracy = ?,
+           rider_updated_at = ?,
+           tracking_stage = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      Number(lat.toFixed(6)),
+      Number(lng.toFixed(6)),
+      Number(Number(heading).toFixed(1)),
+      speedKmh,
+      accuracy,
+      nowIso,
+      nextStage,
+      order.id
+    );
+
+    if (shouldPromoteToOutForDelivery) {
+      db.prepare(
+        `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        order.id,
+        'Out for Delivery',
+        'Live Rider GPS Started',
+        'Dispatch rider started live GPS tracking on the road.',
+        order.courier_name || 'Dispatch Rider',
+        order.waybill_number || '',
+        order.seller_id
+      );
+
+      createNotification({
+        userId: order.buyer_id,
+        title: `Rider En Route: ${order.order_reference}`,
+        message: `Live 3D motorbike tracking is now active for order ${order.order_reference}.`,
+        link: `/track-order?code=${order.order_reference}`,
+        type: 'tracking_update',
+      });
+    }
+  })();
+
+  return res.json({
+    ok: true,
+    riderTrackingActive: true,
+    trackingStage: nextStage,
+    riderLat: Number(lat.toFixed(6)),
+    riderLng: Number(lng.toFixed(6)),
+    riderHeading: Number(Number(heading).toFixed(1)),
+    riderSpeedKmh: speedKmh,
+    riderUpdatedAt: nowIso,
+  });
+});
+
+marketplaceRouter.post('/rider-trip/verify-pin', riderPinLimiter, (req: Request, res: Response) => {
+  const order = lookupActiveRiderTrip(req.body?.token);
+  if (!order) {
+    return res.status(404).json({ error: 'This rider GPS link is invalid or expired.' });
+  }
+  if (order.order_status === 'Cancelled' || order.order_status === 'Completed') {
+    return res.status(409).json({
+      error: `This order is already marked ${order.order_status}.`,
+    });
+  }
+
+  const pin = sanitizeText(req.body?.deliveryPin, 20);
+  if (!order.delivery_pin) {
+    return res.status(400).json({
+      error: 'A 6-digit Buyer Delivery PIN has not been generated for this order yet.',
+    });
+  }
+  if (!pin || !safeTimingEqual(pin, String(order.delivery_pin))) {
+    return res.status(400).json({
+      error: 'Incorrect 6-digit Buyer Handover PIN. Please check with the buyer and try again.',
+    });
+  }
+
+  const confirmedAt = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE orders
+       SET order_status = 'Completed',
+           tracking_stage = 'Delivered / Completed',
+           delivery_confirmed_by = 'seller_pin',
+           delivery_confirmed_at = ?,
+           rider_tracking_active = 0,
+           rider_token_hash = '',
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(confirmedAt, order.id);
+
+    db.prepare(
+      `INSERT INTO order_tracking_events (order_id, stage, location, note, courier_name, waybill_number, actor_user_id)
+       VALUES (?, 'Delivered / Completed', ?, ?, ?, ?, ?)`
+    ).run(
+      order.id,
+      order.delivery_address || order.tracking_location || 'Customer Drop-off',
+      'Handover verified on-site with buyer 6-digit Delivery PIN by dispatch rider.',
+      order.courier_name || 'Dispatch Rider',
+      order.waybill_number || '',
+      order.seller_id
+    );
+
+    const payRow = db
+      .prepare(`SELECT id, status, gateway_verified, escrow_status FROM payments WHERE order_id = ?`)
+      .get(order.id) as
+      | { id: number; status: string; gateway_verified: number; escrow_status: string }
+      | undefined;
+
+    if (
+      payRow &&
+      (payRow.gateway_verified === 1 || payRow.status === 'Payment Confirmed') &&
+      !['Disputed / Frozen', 'Refunded'].includes(payRow.escrow_status)
+    ) {
+      db.prepare(
+        `UPDATE payments
+         SET escrow_status = 'Released on Delivery PIN',
+             escrow_released_at = datetime('now'),
+             escrow_release_trigger = 'rider_pin',
+             updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(payRow.id);
+
+      db.prepare(
+        `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+         VALUES (?, 'Escrow Released on Delivery Handover', ?, ?, 'Funds released upon rider 6-digit Buyer Handover PIN verification.')`
+      ).run(payRow.id, payRow.status, order.seller_id);
+    }
+
+    createNotification({
+      userId: order.buyer_id,
+      title: `Order Delivered: ${order.order_reference}`,
+      message: `Your order ${order.order_reference} handover was confirmed with your 6-digit PIN.`,
+      link: `/buyer-dashboard/orders/${order.id}`,
+      type: 'order_completed',
+    });
+
+    createNotification({
+      userId: order.seller_id,
+      title: `Rider Completed Delivery: ${order.order_reference}`,
+      message: `Dispatch rider verified buyer PIN and completed order ${order.order_reference}. Escrow protection has been released.`,
+      link: `/seller-dashboard?tab=payments`,
+      type: 'order_completed',
+    });
+  })();
+
+  return res.json({
+    ok: true,
+    orderStatus: 'Completed',
+    trackingStage: 'Delivered / Completed',
+    message: 'Buyer Handover PIN verified! Order marked Completed and live GPS tracking ended.',
+  });
+});
+
+function formatPublicReviewerName(rawName: unknown): string {
+  const cleaned = String(rawName || '').trim();
+  if (!cleaned) return 'Verified Buyer';
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) {
+    return parts[0].slice(0, 24);
+  }
+  const first = parts[0].slice(0, 24);
+  const lastInitial = parts[parts.length - 1][0]?.toUpperCase() || '';
+  return lastInitial ? `${first} ${lastInitial}.` : first;
+}
+
+function buildPublicSiteInfo() {
+  const contactName = getPlatformSetting('support_contact_name', 'Michael Aidoo') || 'Michael Aidoo';
+  const email = getPlatformSetting('support_email', SINGLE_ADMIN_EMAIL) || SINGLE_ADMIN_EMAIL;
+  const phone = getPlatformSetting('support_phone', '0205283752') || '0205283752';
+  const whatsappDisplay = getPlatformSetting('support_whatsapp', '+233205283752') || '+233205283752';
+  const supportHours =
+    getPlatformSetting('support_hours', 'Monday – Saturday, 8:00 AM – 6:00 PM GMT') ||
+    'Monday – Saturday, 8:00 AM – 6:00 PM GMT';
+  const operatingRegion =
+    getPlatformSetting('operating_region', 'Ghana (Online Multi-Vendor Marketplace)') ||
+    'Ghana (Online Multi-Vendor Marketplace)';
+  const publicGatewayNotice =
+    getPlatformSetting(
+      'public_gateway_notice',
+      'Online Mobile Money (MTN MoMo, Telecel Cash, AT Money) and Card checkout is supported where active payment gateway settlement is enabled.'
+    ) || '';
+
+  const digits = whatsappDisplay.replace(/[^0-9]/g, '');
+  const whatsappUrl = digits
+    ? `https://wa.me/${digits}?text=${encodeURIComponent('Hello AIDOOMART, I would like assistance with the marketplace.')}`
+    : '';
+
+  const stats = db
+    .prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM seller_profiles sp JOIN users u ON u.id = sp.user_id WHERE sp.application_status = 'Approved' AND u.account_status = 'Active') AS approvedSellers,
+        (SELECT COUNT(*) FROM products p JOIN seller_profiles sp ON sp.user_id = p.seller_id JOIN users u ON u.id = p.seller_id WHERE p.published = 1 AND p.moderated_reason IS NULL AND sp.application_status = 'Approved' AND u.account_status = 'Active') AS publishedProducts,
+        (SELECT COUNT(*) FROM reviews r WHERE COALESCE(r.is_public_hidden, 0) = 0) AS publicReviews`
+    )
+    .get() as { approvedSellers: number; publishedProducts: number; publicReviews: number };
+
+  return {
+    marketplaceName: 'AIDOOMART',
+    liveUrl: 'https://shopaidoomart.netlify.app',
+    commissionPercent: PLATFORM_FEE_PERCENT,
+    paystackConfigured: isPaystackConfigured(),
+    paystackLive: isPaystackConfigured() && !isPaystackTestMode(),
+    support: {
+      adminTitle: 'AIDOOMART Customer Support',
+      contactName,
+      email,
+      phone,
+      whatsappDisplay,
+      whatsappUrl,
+      supportHours,
+      operatingRegion,
+      publicGatewayNotice,
+    },
+    stats: {
+      approvedSellers: Number(stats?.approvedSellers || 0),
+      publishedProducts: Number(stats?.publishedProducts || 0),
+      publicReviews: Number(stats?.publicReviews || 0),
+    },
+  };
+}
+
+marketplaceRouter.get('/site-info', (_req: Request, res: Response) => {
+  return res.json(buildPublicSiteInfo());
+});
+
+marketplaceRouter.get('/faqs', (req: Request, res: Response) => {
+  const category = sanitizeText(req.query.category, 20).toLowerCase();
+  let sql = `SELECT id, category, question, answer, sort_order AS sortOrder, updated_at AS updatedAt
+             FROM faq_entries
+             WHERE is_published = 1`;
+  const params: any[] = [];
+  if (category && ['buyer', 'seller', 'payment'].includes(category)) {
+    sql += ` AND category = ?`;
+    params.push(category);
+  }
+  sql += ` ORDER BY sort_order ASC, id ASC`;
+  const faqs = db.prepare(sql).all(...params);
+  return res.json({ faqs, commissionPercent: PLATFORM_FEE_PERCENT });
+});
+
+marketplaceRouter.get('/feedback', (_req: Request, res: Response) => {
+  const rows = db
+    .prepare(
+      `SELECT r.id, r.product_id AS productId, r.rating, r.comment,
+              r.seller_response AS sellerResponse, r.created_at AS createdAt,
+              u_b.full_name AS buyerFullName,
+              p.title AS productTitle, p.images_json AS productImagesJson,
+              sp.user_id AS sellerUserId, sp.business_name AS sellerBusinessName,
+              sp.verified_badge AS sellerVerifiedBadge
+       FROM reviews r
+       JOIN users u_b ON u_b.id = r.buyer_id
+       JOIN products p ON p.id = r.product_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u_s ON u_s.id = p.seller_id
+       WHERE COALESCE(r.is_public_hidden, 0) = 0
+         AND p.published = 1
+         AND p.moderated_reason IS NULL
+         AND sp.application_status = 'Approved'
+         AND u_s.account_status = 'Active'
+       ORDER BY r.created_at DESC, r.id DESC
+       LIMIT 60`
+    )
+    .all() as Array<Record<string, any>>;
+
+  const agg = db
+    .prepare(
+      `SELECT COUNT(*) AS totalReviews, AVG(r.rating) AS avgRating
+       FROM reviews r
+       JOIN products p ON p.id = r.product_id
+       JOIN seller_profiles sp ON sp.user_id = p.seller_id
+       JOIN users u_s ON u_s.id = p.seller_id
+       WHERE COALESCE(r.is_public_hidden, 0) = 0
+         AND p.published = 1
+         AND p.moderated_reason IS NULL
+         AND sp.application_status = 'Approved'
+         AND u_s.account_status = 'Active'`
+    )
+    .get() as { totalReviews: number; avgRating: number | null };
+
+  const reviews = rows.map((row) => {
+    let productImage = '';
+    try {
+      const imgs = JSON.parse(row.productImagesJson || '[]') as string[];
+      productImage = imgs[0] || '';
+    } catch {
+      productImage = '';
+    }
+    return {
+      id: Number(row.id),
+      productId: Number(row.productId),
+      productTitle: String(row.productTitle || ''),
+      productImage,
+      sellerUserId: Number(row.sellerUserId),
+      sellerBusinessName: String(row.sellerBusinessName || ''),
+      sellerVerified: Boolean(row.sellerVerifiedBadge),
+      buyerDisplayName: formatPublicReviewerName(row.buyerFullName),
+      rating: Number(row.rating),
+      comment: String(row.comment || ''),
+      sellerResponse: row.sellerResponse ? String(row.sellerResponse) : null,
+      createdAt: String(row.createdAt || ''),
+    };
+  });
+
+  return res.json({
+    totalReviews: Number(agg?.totalReviews || 0),
+    averageRating:
+      agg?.avgRating !== null && agg?.avgRating !== undefined
+        ? Number(Number(agg.avgRating).toFixed(1))
+        : null,
+    reviews,
+  });
+});
+
+marketplaceRouter.get('/policies', (_req: Request, res: Response) => {
+  const customRows = db
+    .prepare(`SELECT slug, title, subtitle, updated_at AS updatedAt FROM cms_documents`)
+    .all() as Array<{ slug: string; title: string; subtitle: string; updatedAt: string }>;
+  const customMap = new Map(customRows.map((r) => [r.slug, r]));
+
+  const policies = CMS_POLICY_SLUGS.map((slug) => {
+    const def = DEFAULT_POLICIES[slug];
+    const custom = customMap.get(slug);
+    return {
+      slug,
+      title: custom?.title || def.title,
+      subtitle: custom?.subtitle || def.subtitle,
+      lastUpdated: custom?.updatedAt ? custom.updatedAt.slice(0, 10) : def.lastUpdated,
+      isCustomized: Boolean(custom),
+    };
+  });
+
+  return res.json({ policies });
+});
+
+marketplaceRouter.get('/policies/:slug', (req: Request, res: Response) => {
+  const slug = sanitizeText(req.params.slug, 40).toLowerCase();
+  const def = DEFAULT_POLICIES[slug];
+  if (!def) {
+    return res.status(404).json({ error: 'Requested policy document was not found.' });
+  }
+
+  const custom = db
+    .prepare(`SELECT slug, title, subtitle, sections_json AS sectionsJson, updated_at AS updatedAt FROM cms_documents WHERE slug = ?`)
+    .get(slug) as { slug: string; title: string; subtitle: string; sectionsJson: string; updatedAt: string } | undefined;
+
+  if (custom) {
+    try {
+      const parsedSections = JSON.parse(custom.sectionsJson || '[]');
+      if (Array.isArray(parsedSections) && parsedSections.length > 0) {
+        return res.json({
+          policy: {
+            slug,
+            title: custom.title || def.title,
+            subtitle: custom.subtitle || def.subtitle,
+            lastUpdated: custom.updatedAt ? custom.updatedAt.slice(0, 10) : def.lastUpdated,
+            isCustomized: true,
+            sections: parsedSections,
+          },
+        });
+      }
+    } catch {
+      // fall through to default policy if JSON is invalid
+    }
+  }
+
+  return res.json({
+    policy: {
+      ...def,
+      isCustomized: false,
+    },
+  });
+});
+
+marketplaceRouter.post('/contact', contactFormLimiter, async (req: Request, res: Response) => {
+  const honeypot = sanitizeText(req.body?.website || req.body?.companyTrap, 100);
+  if (honeypot) {
+    return res.status(400).json({ error: 'Unable to verify your submission. Please try again.' });
+  }
+
+  const name = sanitizeText(req.body?.name, 100);
+  const email = sanitizeText(req.body?.email, 160).toLowerCase();
+  const phone = sanitizeText(req.body?.phone, 32);
+  const subject = sanitizeText(req.body?.subject, 160);
+  const message = sanitizeText(req.body?.message, 3000);
+
+  if (name.length < 2) {
+    return res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return res.status(400).json({ error: 'Please enter a valid email address so we can reply to you.' });
+  }
+  if (subject.length < 3) {
+    return res.status(400).json({ error: 'Please enter a subject (at least 3 characters).' });
+  }
+  if (message.length < 10) {
+    return res.status(400).json({ error: 'Please enter a message of at least 10 characters.' });
+  }
+
+  const clientIp = String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
+
+  const insertRes = db
+    .prepare(
+      `INSERT INTO contact_submissions (name, email, phone, subject, message, status, ip_address)
+       VALUES (?, ?, ?, ?, ?, 'New', ?)`
+    )
+    .run(name, email, phone, subject, message, clientIp);
+
+  const submissionId = Number(insertRes.lastInsertRowid);
+
+  const adminUser = db
+    .prepare(`SELECT id, email FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
+    .get() as { id: number; email: string } | undefined;
+
+  if (adminUser) {
+    createNotification({
+      userId: adminUser.id,
+      title: `New Contact Inquiry (#${submissionId})`,
+      message: `${name} (${email}): ${subject}`,
+      link: '/myaidoo?tab=content',
+      type: 'contact_inquiry',
+    });
+  }
+
+  recordActivityLog({
+    actorUserId: req.authUser?.id ?? null,
+    actorEmail: email,
+    actorRole: req.authUser?.role || 'visitor',
+    eventType: 'contact_form_submitted',
+    summary: `Contact inquiry submitted: "${subject}"`,
+    details: `${name} <${email}>${phone ? ` · ${phone}` : ''}`,
+  });
+
+  const supportEmail = getPlatformSetting('support_email', SINGLE_ADMIN_EMAIL) || SINGLE_ADMIN_EMAIL;
+  await sendTransactionalEmail({
+    toEmail: supportEmail,
+    toName: getPlatformSetting('support_contact_name', 'Michael Aidoo') || 'AIDOOMART Support',
+    subject: `AIDOOMART Contact Form #${submissionId}: ${subject}`,
+    eventType: 'contact_form_admin_alert',
+    headline: `New Support Message: ${subject}`,
+    bodyHtml: `
+      <p>A visitor submitted a message through the AIDOOMART Contact Us page:</p>
+      <p><strong>Reference:</strong> #${submissionId}<br/>
+         <strong>From:</strong> ${escapeHtml(name)}<br/>
+         <strong>Email:</strong> ${escapeHtml(email)}<br/>
+         <strong>Phone:</strong> ${escapeHtml(phone || 'Not provided')}</p>
+      <p><strong>Message:</strong></p>
+      <p style="white-space:pre-line;background:#F8FAFC;padding:12px;border-radius:8px;border:1px solid #E2E8F0;">${escapeHtml(message)}</p>
+    `,
+    ctaLabel: 'Review in Admin Dashboard',
+    ctaUrl: `${req.protocol}://${req.get('host') || 'shopaidoomart.netlify.app'}/myaidoo?tab=content`,
+  }).catch(() => {});
+
+  return res.status(201).json({
+    ok: true,
+    submissionId,
+    message:
+      'Thank you for contacting AIDOOMART. Your message has been received by our support team and logged under your inquiry reference.',
+  });
+});
+

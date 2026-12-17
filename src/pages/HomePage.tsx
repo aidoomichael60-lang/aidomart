@@ -7,6 +7,7 @@ import { SafeAssetImage } from '../components/SafeAssetImage';
 import { ProductCard } from '../components/ProductCard';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { InstantSearchBar } from '../components/InstantSearchBar';
+import { PromoTagGraphic } from '../components/PromoTagGraphic';
 
 interface HomePageProps {
   onNavigate: (path: string) => void;
@@ -199,7 +200,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
         </div>
       </section>
 
-      {/* 2. Marketplace Trust Cards (fully visible grid, no horizontal scroll) */}
+      {/* 2. Marketplace Overview, Value Proposition & Trust Cards */}
       <section id="how-it-works" className="relative overflow-hidden border-b border-slate-200 bg-white">
         <div className="absolute inset-0 pointer-events-none">
           <SafeAssetImage
@@ -210,26 +211,50 @@ export function HomePage({ onNavigate }: HomePageProps) {
           <div className="absolute inset-0 bg-gradient-to-b from-white/92 via-white/88 to-slate-50/95" />
         </div>
 
-        <div className="relative max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-10 min-w-0">
-          <div className="max-w-3xl min-w-0">
-            <h2 className="font-display text-base sm:text-2xl lg:text-3xl font-bold text-[#0B1F3A] [text-wrap:balance]">
-              Verified independent sellers, secure online payments
-            </h2>
-            <p className="mt-1 sm:mt-2 text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-              Discover authentic listings, pay safely online via MTN MoMo, Telecel Cash, AT Money, or Card, and track every order with confidence.
-            </p>
+        <div className="relative max-w-7xl mx-auto px-3 sm:px-6 py-6 sm:py-10 min-w-0">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+            <div className="max-w-3xl min-w-0">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#F97316]">
+                Multi-Vendor Online Marketplace
+              </p>
+              <h2 className="mt-1 font-display text-lg sm:text-2xl lg:text-3xl font-bold text-[#0B1F3A] [text-wrap:balance]">
+                Connecting buyers with admin-approved independent sellers across Ghana
+              </h2>
+              <p className="mt-1.5 sm:mt-2 text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
+                AIDOOMART is a centralized multi-vendor e-commerce platform—not a single-store shop. Buyers discover verified products, track orders, message sellers, and submit verified reviews, while approved businesses and independent vendors manage storefronts, inventory, and fulfillment under a transparent 10% marketplace commission.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onNavigate('/shop')}
+                className="inline-flex items-center gap-1.5 min-h-[42px] px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs sm:text-sm font-semibold transition-colors"
+              >
+                <span>Start Shopping</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('/register?role=seller')}
+                className="inline-flex items-center gap-1.5 min-h-[42px] px-4 py-2.5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs sm:text-sm font-semibold transition-colors"
+              >
+                <span>Become a Seller</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          <div className="mt-4 sm:mt-6 grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-5">
+          <div className="mt-5 sm:mt-6 grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-5">
             <div className="min-w-0 bg-white/95 border border-slate-200 rounded-xl p-3.5 sm:p-5 space-y-1.5 sm:space-y-2">
               <div className="flex items-center gap-2 md:block">
                 <ShieldCheck className="w-4 h-4 sm:w-6 sm:h-6 text-[#F97316] shrink-0" />
                 <h3 className="font-display text-xs sm:text-base font-bold text-[#0B1F3A] md:mt-2">
-                  Admin-Vetted Sellers
+                  Admin-Vetted Independent Sellers
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-                Every seller undergoes administrator review before publishing products.
+                Every business or individual vendor submits profile details, location, and supporting documents for administrator approval before publishing listings.
               </p>
             </div>
 
@@ -237,11 +262,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div className="flex items-center gap-2 md:block">
                 <Wallet className="w-4 h-4 sm:w-6 sm:h-6 text-[#F97316] shrink-0" />
                 <h3 className="font-display text-xs sm:text-base font-bold text-[#0B1F3A] md:mt-2">
-                  Verified Online Payments
+                  Transparent Checkout &amp; 10% Fee
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-                Pay securely via MTN MoMo, Telecel Cash, AT Money, or Card with seller confirmation on every order.
+                Checkout supports verified Mobile Money (MTN MoMo, Telecel Cash, AT Money) and Card where gateway settlement is active, with a flat 10% platform fee (GHS 100 sale = GHS 10 fee / GHS 90 seller share).
               </p>
             </div>
 
@@ -249,11 +274,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
               <div className="flex items-center gap-2 md:block">
                 <Truck className="w-4 h-4 sm:w-6 sm:h-6 text-[#F97316] shrink-0" />
                 <h3 className="font-display text-xs sm:text-base font-bold text-[#0B1F3A] md:mt-2">
-                  Clear Order & Review Workflow
+                  Order Tracking, Handover PIN &amp; Reviews
                 </h3>
               </div>
               <p className="text-xs sm:text-sm text-slate-600 leading-snug sm:leading-relaxed">
-                Live tracking milestones, instant email updates, and verified buyer reviews.
+                Every order gets a unique reference, delivery milestone tracking, 6-digit handover confirmation, buyer-seller chat, and verified purchase reviews.
               </p>
             </div>
           </div>
@@ -496,17 +521,32 @@ export function HomePage({ onNavigate }: HomePageProps) {
           {promotions.length > 0 && (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 sm:gap-6 pt-1">
               {promotions.map((promo) => (
-                <div key={promo.id} className="min-w-0 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-2">
+                <div
+                  key={promo.id}
+                  className="relative min-w-0 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-2"
+                >
+                  {promo.discountPercent ? (
+                    <PromoTagGraphic
+                      discountPercent={promo.discountPercent}
+                      size="sm"
+                      className="float-right ml-2 mb-1"
+                    />
+                  ) : null}
                   <p className="text-xs text-slate-500">{promo.sellerBusinessName}</p>
                   <h3 className="font-display text-sm sm:text-base font-bold text-[#0B1F3A]">
                     {promo.title}
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600">{promo.description}</p>
+                  {promo.promoCode && (
+                    <p className="text-[11px] font-mono font-bold text-[#0B1F3A] bg-orange-50 border border-orange-200 rounded px-2 py-1 inline-block">
+                      Use code: {promo.promoCode}
+                    </p>
+                  )}
                   {promo.productId && (
                     <button
                       type="button"
                       onClick={() => onNavigate(`/product/${promo.productId}`)}
-                      className="text-xs font-semibold text-[#F97316] hover:underline pt-1 inline-flex items-center gap-1"
+                      className="text-xs font-semibold text-[#F97316] hover:underline pt-1 flex items-center gap-1"
                     >
                       <span>View featured product</span>
                       <ArrowRight className="w-3.5 h-3.5" />
@@ -516,6 +556,54 @@ export function HomePage({ onNavigate }: HomePageProps) {
               ))}
             </div>
           )}
+        </div>
+      </section>
+
+      {/* 6. Public Marketplace Resources & Legal Policies */}
+      <section className="bg-white border-t border-slate-200 py-8 sm:py-10">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+            <div>
+              <h2 className="font-display text-base sm:text-xl font-bold text-[#0B1F3A]">
+                Marketplace Guides &amp; Official Policies
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
+                Full transparency on how AIDOOMART works, seller verification, shipping, refunds, and data privacy.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('/contact')}
+              className="text-xs font-semibold text-[#F97316] hover:underline self-start sm:self-auto"
+            >
+              Need assistance? Contact Support →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3">
+            {[
+              { label: 'About AIDOOMART', sub: 'Mission & operating model', path: '/about' },
+              { label: 'How It Works', sub: 'Buyer & seller workflows', path: '/how-it-works' },
+              { label: 'FAQ', sub: 'Buyer, seller & payment Q&A', path: '/faq' },
+              { label: 'Customer Feedback', sub: 'Verified buyer reviews', path: '/customer-feedback' },
+              { label: 'Contact Support', sub: 'Support channels & form', path: '/contact' },
+              { label: 'Terms of Service', sub: 'Platform rules & use', path: '/terms' },
+              { label: 'Shipping & Delivery', sub: 'Timelines & handover PIN', path: '/shipping-policy' },
+              { label: 'Refund Policy', sub: 'Disputes & refund stages', path: '/refund-policy' },
+              { label: 'Privacy Policy', sub: 'Data protection & security', path: '/privacy-policy' },
+              { label: 'Seller Policy', sub: 'Approval & 10% commission', path: '/seller-policy' },
+            ].map((item) => (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => onNavigate(item.path)}
+                className="text-left p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-white hover:border-[#F97316] transition-colors"
+              >
+                <p className="font-display text-xs sm:text-sm font-bold text-[#0B1F3A]">{item.label}</p>
+                <p className="text-[11px] text-slate-500 mt-0.5">{item.sub}</p>
+              </button>
+            ))}
+          </div>
         </div>
       </section>
     </div>

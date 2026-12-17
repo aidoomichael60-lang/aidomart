@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ChevronLeft, ChevronRight, MapPin, MessageSquare, Pencil, Send, ShoppingCart, Star, Store, X, ZoomIn } from 'lucide-react';
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Heart, Layers, MapPin, MessageSquare, Pencil, Send, ShoppingCart, Star, Store, Tag, X, ZoomIn } from 'lucide-react';
 import { apiRequest, subscribeDataChanged } from '../lib/api';
 import { trackViewItem } from '../lib/analytics';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
+import { useWishlist } from '../context/WishlistContext';
 import type { Product, ProductReview } from '../types/marketplace';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { VerifiedBadge } from '../components/VerifiedBadge';
-import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { PromoTagGraphic } from '../components/PromoTagGraphic';
+import { WhatsAppIcon, buildWhatsAppShareMessageUrl, buildWhatsAppUrl } from '../components/WhatsAppIcon';
 
 interface ProductDetailPageProps {
   productId: number;
@@ -17,6 +19,8 @@ interface ProductDetailPageProps {
 export function ProductDetailPage({ productId, onNavigate }: ProductDetailPageProps) {
   const { user } = useAuth();
   const { addToCart } = useCart();
+  const { isWishlisted, toggleWishlist } = useWishlist();
+  const [wishlistBusy, setWishlistBusy] = useState(false);
 
   const [product, setProduct] = useState<Product | null>(null);
   const [reviews, setReviews] = useState<ProductReview[]>([]);
@@ -29,6 +33,7 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
   const [quantity, setQuantity] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [copiedPromoCode, setCopiedPromoCode] = useState(false);
   const lastViewedProductId = useRef<number | null>(null);
 
   const colorSwatchClass = (colorName: string) => {
@@ -196,6 +201,13 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
               fallbackSubtitle={product.categoryName}
               className="w-full h-full object-cover"
             />
+            {product.activePromo && (
+              <PromoTagGraphic
+                discountPercent={product.activePromo.discountPercent}
+                size="lg"
+                className="absolute top-3 left-3 z-10"
+              />
+            )}
             {product.images.length > 0 && (
               <button
                 type="button"
@@ -247,9 +259,53 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
             <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1F3A] mt-2 break-words">
               {product.title}
             </h1>
-            <p className="text-xl sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-2.5 sm:mt-3">
-              GHS {product.price.toFixed(2)}
-            </p>
+            {product.activePromo ? (
+              <div className="mt-2.5 sm:mt-3 space-y-2.5">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <span className="text-xl sm:text-2xl font-mono font-bold text-[#EA580C] tabular-nums">
+                    GHS {product.activePromo.discountedPrice.toFixed(2)}
+                  </span>
+                  <span className="text-sm sm:text-base font-mono text-slate-400 line-through tabular-nums">
+                    GHS {product.price.toFixed(2)}
+                  </span>
+                </div>
+
+                <div className="rounded-xl border border-orange-200 bg-orange-50/75 p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#9A3412]">
+                      <Tag className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {product.activePromo.discountPercent}% OFF · {product.activePromo.title}
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Apply code at checkout to get this discount
+                      {product.activePromo.firstTimeOnly ? ' (First-time buyers of this store)' : ''}.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(product.activePromo!.code).catch(() => {});
+                      setCopiedPromoCode(true);
+                      window.setTimeout(() => setCopiedPromoCode(false), 2000);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-[#EA580C] text-white text-xs font-mono font-bold transition-colors shrink-0"
+                  >
+                    <span>{product.activePromo.code}</span>
+                    {copiedPromoCode ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-orange-300" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xl sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-2.5 sm:mt-3">
+                GHS {product.price.toFixed(2)}
+              </p>
+            )}
           </div>
 
           <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
@@ -332,37 +388,160 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
             </div>
           )}
 
-          <div className="flex items-end gap-3 min-w-0">
-            <div className="shrink-0">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Quantity</label>
-              <input
-                type="number"
-                min={1}
-                max={Math.max(1, product.stock)}
-                value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Math.min(product.stock || 1, Number(e.target.value) || 1)))}
-                className="w-20 min-h-[44px] px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-sm font-mono tabular-nums"
-              />
+          {/* Bulk / Wholesale Quantity Tier Discounts */}
+          {product.quantityTiers && product.quantityTiers.length > 0 && (() => {
+            const sortedTiers = [...product.quantityTiers].sort((a, b) => a.minQty - b.minQty);
+            const activeTier = [...sortedTiers]
+              .reverse()
+              .find((t) => quantity >= t.minQty) || null;
+            const promoPct = product.activePromo?.discountPercent || 0;
+            const tierPct = activeTier?.discountPercent || 0;
+            const bestPct = Math.max(promoPct, tierPct);
+            const effectiveUnitPrice =
+              bestPct > 0
+                ? Number((product.price * (1 - bestPct / 100)).toFixed(2))
+                : product.price;
+
+            return (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0B1F3A]">
+                    <Layers className="w-3.5 h-3.5 text-[#F97316]" />
+                    <span>Bulk Quantity Discounts</span>
+                  </p>
+                  <span className="text-[11px] font-mono font-semibold text-emerald-700 tabular-nums">
+                    {activeTier
+                      ? `${activeTier.discountPercent}% bulk rate active`
+                      : 'Tap a tier to apply'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {sortedTiers.map((tier) => {
+                    const tierUnitPrice = Number(
+                      (product.price * (1 - tier.discountPercent / 100)).toFixed(2)
+                    );
+                    const isSelected = activeTier?.minQty === tier.minQty;
+                    const disabled = product.stock > 0 && tier.minQty > product.stock;
+                    return (
+                      <button
+                        key={tier.minQty}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() =>
+                          setQuantity(Math.max(1, Math.min(product.stock || tier.minQty, tier.minQty)))
+                        }
+                        className={`text-left px-3 py-2 rounded-lg border transition-colors disabled:opacity-50 ${
+                          isSelected
+                            ? 'bg-[#0B1F3A] text-white border-[#0B1F3A]'
+                            : 'bg-white text-slate-800 border-slate-200 hover:border-[#F97316]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 text-xs font-bold">
+                          <span>{tier.minQty}+ units</span>
+                          <span className={isSelected ? 'text-orange-300' : 'text-[#EA580C]'}>
+                            -{tier.discountPercent}%
+                          </span>
+                        </div>
+                        <p
+                          className={`text-[11px] font-mono tabular-nums mt-0.5 ${
+                            isSelected ? 'text-slate-200' : 'text-slate-500'
+                          }`}
+                        >
+                          GHS {tierUnitPrice.toFixed(2)} / unit
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+                {quantity > 1 && bestPct > 0 && (
+                  <p className="text-[11px] text-slate-600 tabular-nums">
+                    Estimated total for {quantity} units:{' '}
+                    <strong className="font-mono text-[#0B1F3A]">
+                      GHS {(effectiveUnitPrice * quantity).toFixed(2)}
+                    </strong>{' '}
+                    ({tierPct > promoPct ? `${tierPct}% bulk tier applied` : `${promoPct}% promo applied — highest single discount applies`})
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+
+          <div className="space-y-2.5">
+            <div className="flex items-end gap-3 min-w-0">
+              <div className="shrink-0">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Quantity</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={Math.max(1, product.stock)}
+                  value={quantity}
+                  onChange={(e) => setQuantity(Math.max(1, Math.min(product.stock || 1, Number(e.target.value) || 1)))}
+                  className="w-20 min-h-[44px] px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-sm font-mono tabular-nums"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={product.stock <= 0}
+                onClick={() => {
+                  const combinedSelection = [
+                    selectedSize ? `Size: ${selectedSize}` : '',
+                    selectedColor ? `Color: ${selectedColor}` : '',
+                    selectedVariation || '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  addToCart(product, quantity, combinedSelection);
+                }}
+                className="flex-1 min-w-0 min-h-[44px] py-3 px-4 sm:px-5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:bg-slate-200 disabled:text-slate-400 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <ShoppingCart className="w-4 h-4 shrink-0" />
+                <span>{product.stock > 0 ? 'Add to Cart' : 'Out of Stock'}</span>
+              </button>
             </div>
 
-            <button
-              type="button"
-              disabled={product.stock <= 0}
-              onClick={() => {
-                const combinedSelection = [
-                  selectedSize ? `Size: ${selectedSize}` : '',
-                  selectedColor ? `Color: ${selectedColor}` : '',
-                  selectedVariation || '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
-                addToCart(product, quantity, combinedSelection);
-              }}
-              className="flex-1 min-w-0 min-h-[44px] py-3 px-4 sm:px-5 rounded-lg bg-[#F97316] hover:bg-[#EA580C] disabled:bg-slate-200 disabled:text-slate-400 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <ShoppingCart className="w-4 h-4 shrink-0" />
-              <span>{product.stock > 0 ? 'Add to Cart' : 'Out of Stock'}</span>
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {(!user || user.role === 'buyer') && (
+                <button
+                  type="button"
+                  disabled={wishlistBusy}
+                  onClick={async () => {
+                    if (!user) {
+                      onNavigate('/login');
+                      return;
+                    }
+                    setWishlistBusy(true);
+                    try {
+                      await toggleWishlist(product.id);
+                    } finally {
+                      setWishlistBusy(false);
+                    }
+                  }}
+                  className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                    isWishlisted(product.id)
+                      ? 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Heart className={`w-3.5 h-3.5 ${isWishlisted(product.id) ? 'fill-current text-rose-600' : ''}`} />
+                  <span>{isWishlisted(product.id) ? 'Saved in Wishlist' : 'Save for Price Drops'}</span>
+                </button>
+              )}
+
+              <a
+                href={buildWhatsAppShareMessageUrl(
+                  product.activePromo
+                    ? `Check out "${product.title}" on AIDOOMART for GHS ${product.activePromo.discountedPrice.toFixed(2)} (${product.activePromo.discountPercent}% OFF with code ${product.activePromo.code}): ${window.location.origin}/product/${product.id}`
+                    : `Check out "${product.title}" on AIDOOMART for GHS ${product.price.toFixed(2)}: ${window.location.origin}/product/${product.id}`
+                )}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
+                <span>Share Product on WhatsApp</span>
+              </a>
+            </div>
           </div>
 
           {user?.role === 'seller' && user.id === product.sellerId && (

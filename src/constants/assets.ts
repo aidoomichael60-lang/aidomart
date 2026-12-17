@@ -25,7 +25,7 @@ export const AIDOMART_ASSETS = {
         title: 'Verified Online Payments',
         subtitle: 'Pay securely via MTN MoMo, Telecel Cash, AT Money, or Card with unique order references and seller confirmation.',
         ctaLabel: 'How AIDOOMART Works',
-        ctaTarget: '/#how-it-works',
+        ctaTarget: '/how-it-works',
       },
       {
         src: '/static/image/homepage/carousel/slide-04.jpg',
@@ -153,7 +153,7 @@ export const AIDOMART_ASSETS = {
 } as const;
 
 export const AIDOMART_CONTACT = {
-  adminTitle: 'AIDOOMART Marketplace Administrator',
+  adminTitle: 'AIDOOMART Customer Support',
   contactName: 'Michael Aidoo',
   phone: '0205283752',
   whatsappDisplay: '+233205283752',

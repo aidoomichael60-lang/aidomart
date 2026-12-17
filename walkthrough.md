@@ -78,4 +78,14 @@ All checks below were executed end-to-end against the live Express application (
    - 5 invalid login OTP attempts triggered `429 Too Many Requests` and invalidated the token so subsequent verification with the valid code returned `400 Bad Request`.
    - `POST /api/auth/logout` and `POST /api/auth/reset-password` immediately invalidated active sessions (`GET /api/auth/me` returned `user: null`) and pending login OTPs.
    - Repeated login requests with rotating emails from one IP hit `429 Too Many Requests`; repeated `/api/marketplace/track/:reference` requests hit `429 Too Many Requests`.
+10. **Credential Hygiene, Private KYC Disk Scrubbing & Dependency Audit**:
+   - Removed literal initial administrator password from `server/db.ts`, replaced with `ADMIN_INITIAL_PASSWORD` environment variable support.
+   - Verified `DELETE /api/seller/application/documents/:docId` enforces `seller_profile_id` ownership and removes the stored Ghana Card / KYC file cleanly inside `PRIVATE_UPLOAD_DIR`.
+   - Verified `Permissions-Policy: camera=(), microphone=(), geolocation=(self)` allows first-party rider GPS tracking while blocking third-party embeds.
+   - Ran `bun audit` across 350 locked packages with `0` vulnerabilities found.
+11. **Private Admin Isolation & Main vs. Delegated Administrator Controls**:
+   - Confirmed public sign-in (`/login`) exposes zero administrator setup prompts and legacy `/api/auth/admin-setup-status` and `/api/auth/admin-claim` routes return `404 Not Found`.
+   - Verified Main Administrator (`aidoomichael60@gmail.com`, `isMainAdmin: true`) can create delegated administrators (`POST /api/admin/admins` -> `201`), reset delegated administrator passwords with immediate session revocation (`POST /api/admin/admins/:id/reset-password` -> `200`), suspend (`PATCH /api/admin/users/:id/status`), and revoke admin access (`DELETE /api/admin/admins/:id` -> `200`).
+   - Verified delegated administrators (`isMainAdmin: false`) can operate day-to-day admin dashboards (`200`), receive `403 Forbidden` when attempting to create admins, reset admin passwords, or modify/revoke the Main Administrator, and receive zero self-service reset tokens on `POST /api/auth/forgot-password`.
+
 

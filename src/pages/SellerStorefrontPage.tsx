@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, MapPin, Phone, Mail, MessageSquare, Send, Store } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, MapPin, Phone, Mail, MessageSquare, Send, ShieldCheck, Star, Store } from 'lucide-react';
 import { apiRequest, subscribeDataChanged } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { Product } from '../types/marketplace';
+import type { Product, SellerTrustMetrics } from '../types/marketplace';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { ProductCard } from '../components/ProductCard';
-import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { WhatsAppIcon, buildWhatsAppShareMessageUrl, buildWhatsAppUrl } from '../components/WhatsAppIcon';
 
 interface SellerStorefrontPageProps {
   sellerUserId: number;
@@ -29,6 +29,7 @@ interface PublicSeller {
   paystackEnabled?: boolean;
   momoEnabled: boolean;
   bankEnabled: boolean;
+  trustMetrics?: SellerTrustMetrics;
 }
 
 export function SellerStorefrontPage({ sellerUserId, onNavigate }: SellerStorefrontPageProps) {
@@ -253,7 +254,130 @@ export function SellerStorefrontPage({ sellerUserId, onNavigate }: SellerStorefr
                 <span>WhatsApp Seller</span>
               </a>
             )}
+
+            <a
+              href={buildWhatsAppShareMessageUrl(
+                `Browse "${seller.businessName}" on AIDOOMART${seller.locationCity ? ` (${seller.locationCity})` : ''}: ${window.location.origin}/seller/${seller.userId}`
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold transition-colors"
+            >
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              <span>Share Store on WhatsApp</span>
+            </a>
           </div>
+
+          {/* Seller Profile Trust & Fulfillment Breakdown */}
+          {seller.trustMetrics && (
+            <div className="pt-3 border-t border-slate-100 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-500">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  <span>Merchant Verification &amp; Fulfillment Profile</span>
+                </p>
+                {seller.trustMetrics.memberSince && (
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    Member since {new Date(seller.trustMetrics.memberSince).getFullYear()}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                  <span className="text-[11px] text-slate-500 block">Completed Orders</span>
+                  <strong className="font-mono text-sm font-bold text-[#0B1F3A] tabular-nums">
+                    {seller.trustMetrics.completedOrdersCount}
+                  </strong>
+                  <span className="text-[10px] text-slate-500 block mt-0.5 tabular-nums">
+                    {seller.trustMetrics.pinVerifiedOrdersCount} PIN-verified
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                  <span className="text-[11px] text-slate-500 block">Fulfillment Rate</span>
+                  <strong className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                    {seller.trustMetrics.deliverySuccessRate !== null
+                      ? `${seller.trustMetrics.deliverySuccessRate}%`
+                      : 'New Store'}
+                  </strong>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    Successful deliveries
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                  <span className="text-[11px] text-slate-500 block">Customer Rating</span>
+                  <strong className="inline-flex items-center gap-1 font-mono text-sm font-bold text-[#0B1F3A] tabular-nums">
+                    <Star className="w-3.5 h-3.5 text-[#F97316] fill-current" />
+                    <span>
+                      {seller.trustMetrics.reviewCount > 0
+                        ? `${seller.trustMetrics.avgRating} / 5`
+                        : 'No reviews'}
+                    </span>
+                  </strong>
+                  <span className="text-[10px] text-slate-500 block mt-0.5 tabular-nums">
+                    {seller.trustMetrics.reviewCount} verified{' '}
+                    {seller.trustMetrics.reviewCount === 1 ? 'review' : 'reviews'}
+                  </span>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                  <span className="text-[11px] text-slate-500 block">Open Disputes</span>
+                  <strong
+                    className={`font-mono text-sm font-bold tabular-nums ${
+                      seller.trustMetrics.unresolvedDisputesCount === 0
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {seller.trustMetrics.unresolvedDisputesCount}
+                  </strong>
+                  <span className="text-[10px] text-slate-500 block mt-0.5">
+                    Active refund claims
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600">
+                <span className="inline-flex items-center gap-1">
+                  <CheckCircle2
+                    className={`w-3.5 h-3.5 ${
+                      seller.trustMetrics.verifiedBadge ? 'text-emerald-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {seller.trustMetrics.verifiedBadge
+                      ? 'Ghana Card & Business KYC Verified'
+                      : 'Admin Approval Active'}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <CheckCircle2
+                    className={`w-3.5 h-3.5 ${
+                      seller.trustMetrics.paystackEnabled ? 'text-emerald-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>
+                    {seller.trustMetrics.paystackEnabled
+                      ? 'Verified Payout Account Linked'
+                      : 'Payout Account Pending'}
+                  </span>
+                </span>
+                {seller.trustMetrics.physicalInspectionConducted && (
+                  <span className="inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>
+                      Physical Store Inspection Completed
+                      {seller.trustMetrics.physicalInspectionDate
+                        ? ` (${new Date(seller.trustMetrics.physicalInspectionDate).toLocaleDateString()})`
+                        : ''}
+                    </span>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {chatOpen && user?.role === 'buyer' && (
             <form

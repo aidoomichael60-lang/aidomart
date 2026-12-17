@@ -1,9 +1,12 @@
 import React from 'react';
-import { ShoppingCart, Store } from 'lucide-react';
+import { Heart, ShoppingCart, Store } from 'lucide-react';
 import type { Product } from '../types/marketplace';
+import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
+import { useWishlist } from '../context/WishlistContext';
 import { SafeAssetImage } from './SafeAssetImage';
 import { VerifiedBadge } from './VerifiedBadge';
+import { PromoTagGraphic } from './PromoTagGraphic';
 
 interface ProductCardProps {
   product: Product;
@@ -11,23 +14,68 @@ interface ProductCardProps {
 }
 
 export function ProductCard({ product, onNavigate }: ProductCardProps) {
+  const { user } = useAuth();
   const { addToCart } = useCart();
+  const { isWishlisted, toggleWishlist } = useWishlist();
+  const saved = isWishlisted(product.id);
+
+  const sortedTiers = product.quantityTiers && product.quantityTiers.length > 0
+    ? [...product.quantityTiers].sort((a, b) => b.discountPercent - a.discountPercent)
+    : [];
+  const bestTier = sortedTiers[0] || null;
+  const minQtyTier = product.quantityTiers && product.quantityTiers.length > 0
+    ? [...product.quantityTiers].sort((a, b) => a.minQty - b.minQty)[0]
+    : null;
+
+  const handleToggleWishlist = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!user) {
+      onNavigate('/login');
+      return;
+    }
+    if (user.role !== 'buyer') return;
+    await toggleWishlist(product.id);
+  };
 
   return (
     <article className="group bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
-      <button
-        type="button"
-        onClick={() => onNavigate(`/product/${product.id}`)}
-        className="block h-32 sm:h-44 lg:h-48 w-full bg-slate-100 overflow-hidden text-left shrink-0"
-      >
-        <SafeAssetImage
-          src={product.images[0] || ''}
-          alt={product.title}
-          fallbackTitle={product.title}
-          fallbackSubtitle={product.categoryName}
-          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-        />
-      </button>
+      <div className="relative h-32 sm:h-44 lg:h-48 w-full bg-slate-100 overflow-hidden shrink-0">
+        <button
+          type="button"
+          onClick={() => onNavigate(`/product/${product.id}`)}
+          className="block w-full h-full text-left"
+        >
+          <SafeAssetImage
+            src={product.images[0] || ''}
+            alt={product.title}
+            fallbackTitle={product.title}
+            fallbackSubtitle={product.categoryName}
+            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+          />
+        </button>
+        {product.activePromo && (
+          <PromoTagGraphic
+            discountPercent={product.activePromo.discountPercent}
+            size="sm"
+            className="absolute top-2 left-2 z-10 pointer-events-none"
+          />
+        )}
+        {(!user || user.role === 'buyer') && (
+          <button
+            type="button"
+            onClick={handleToggleWishlist}
+            aria-label={saved ? `Remove ${product.title} from wishlist` : `Save ${product.title} to wishlist`}
+            title={saved ? 'Saved to wishlist' : 'Save for price-drop alerts'}
+            className={`absolute top-2 right-2 z-10 w-8 h-8 rounded-full flex items-center justify-center shadow-sm border transition-colors ${
+              saved
+                ? 'bg-rose-500 border-rose-500 text-white'
+                : 'bg-white/90 hover:bg-white border-slate-200 text-slate-600 hover:text-rose-500'
+            }`}
+          >
+            <Heart className={`w-4 h-4 ${saved ? 'fill-current' : ''}`} />
+          </button>
+        )}
+      </div>
 
       <div className="p-2.5 sm:p-4 flex-1 flex flex-col justify-between gap-2 sm:gap-3">
         <div>
@@ -64,6 +112,11 @@ export function ProductCard({ product, onNavigate }: ProductCardProps) {
               )}
             </div>
           )}
+          {bestTier && minQtyTier && (
+            <p className="mt-1.5 text-[11px] font-medium text-emerald-700 truncate">
+              Bulk save: up to {bestTier.discountPercent}% off ({minQtyTier.minQty}+ units)
+            </p>
+          )}
         </div>
 
         {/* Mandatory Seller Profile Link & Identification */}
@@ -95,10 +148,28 @@ export function ProductCard({ product, onNavigate }: ProductCardProps) {
           </div>
         )}
 
-        <div className="pt-1 sm:pt-2 flex items-center justify-between gap-2">
-          <span className="text-xs sm:text-base font-mono font-bold text-[#0B1F3A] tabular-nums truncate">
-            GHS {product.price.toFixed(2)}
-          </span>
+        <div className="pt-1 sm:pt-2 flex items-center justify-between gap-1.5 sm:gap-2">
+          <div className="min-w-0">
+            {product.activePromo ? (
+              <>
+                <div className="flex flex-wrap items-baseline gap-x-1.5">
+                  <span className="text-xs sm:text-base font-mono font-bold text-[#EA580C] tabular-nums">
+                    GHS {product.activePromo.discountedPrice.toFixed(2)}
+                  </span>
+                  <span className="text-[10px] sm:text-xs font-mono text-slate-400 line-through tabular-nums">
+                    GHS {product.price.toFixed(2)}
+                  </span>
+                </div>
+                <p className="text-[10px] font-mono font-semibold text-[#0B1F3A] truncate">
+                  Code: {product.activePromo.code}
+                </p>
+              </>
+            ) : (
+              <span className="text-xs sm:text-base font-mono font-bold text-[#0B1F3A] tabular-nums block">
+                GHS {product.price.toFixed(2)}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             disabled={product.stock <= 0}
@@ -112,7 +183,7 @@ export function ProductCard({ product, onNavigate }: ProductCardProps) {
                 .join(' · ');
               addToCart(product, 1, defaultVariant);
             }}
-            className="inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 min-h-[38px] sm:min-h-[40px] rounded-lg bg-[#0B1F3A] hover:bg-[#F97316] disabled:bg-slate-200 disabled:text-slate-400 text-white text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center gap-1 px-2 sm:px-3 min-h-[38px] sm:min-h-[40px] rounded-lg bg-[#0B1F3A] hover:bg-[#F97316] disabled:bg-slate-200 disabled:text-slate-400 text-white text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
             <ShoppingCart className="w-3.5 h-3.5" />
             <span className="sm:hidden">{product.stock > 0 ? 'Add' : 'Out'}</span>
