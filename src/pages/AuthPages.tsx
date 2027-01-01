@@ -97,6 +97,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const [availableCategories, setAvailableCategories] = useState<string[]>(FALLBACK_CATEGORY_NAMES);
   const [customCategoryInput, setCustomCategoryInput] = useState('');
   const [agreementAccepted, setAgreementAccepted] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
 
   useEffect(() => {
     apiRequest<{ categories: MarketplaceCategory[] }>('/api/marketplace/categories')
@@ -366,6 +367,10 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const handleRegister = async (saveAsDraft: boolean) => {
     setError('');
     setInfo('');
+    if (!saveAsDraft && !termsAccepted) {
+      setError('Please agree to the Terms of Service and Privacy Policy to create your account.');
+      return;
+    }
     if (regRole === 'seller' && !saveAsDraft && !agreementAccepted) {
       setError(
         'Please read and accept the AIDOOMART Seller Platform Agreement (10% flat commission & compliance terms) before submitting your application.'
@@ -843,6 +848,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   <input
                     type="text"
                     required
+                    maxLength={120}
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
@@ -1122,40 +1128,48 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                 )}
               </div>
 
-              <p className="text-[11px] text-slate-500 leading-relaxed text-center">
-                By creating an account on AIDOOMART, you acknowledge our{' '}
-                <a
-                  href="/terms"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
-                >
-                  Terms of Service
-                </a>
-                ,{' '}
-                <a
-                  href="/privacy-policy"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
-                >
-                  Privacy Policy
-                </a>
-                {regRole === 'seller' && (
-                  <>
-                    , and{' '}
-                    <a
-                      href="/seller-policy"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
-                    >
-                      Seller Policy
-                    </a>
-                  </>
-                )}
-                .
-              </p>
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 leading-relaxed cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={termsAccepted}
+                  onChange={(e) => setTermsAccepted(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 shrink-0"
+                />
+                <span>
+                  I agree to the{' '}
+                  <a
+                    href="/terms"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                  >
+                    Terms of Service
+                  </a>{' '}
+                  and{' '}
+                  <a
+                    href="/privacy-policy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                  >
+                    Privacy Policy
+                  </a>
+                  {regRole === 'seller' && (
+                    <>
+                      , and{' '}
+                      <a
+                        href="/seller-policy"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-[#0B1F3A] hover:text-[#F97316] underline"
+                      >
+                        Seller Policy (10% commission)
+                      </a>
+                    </>
+                  )}
+                  .
+                </span>
+              </label>
 
               <div className="relative py-1">
                 <div className="absolute inset-0 flex items-center">

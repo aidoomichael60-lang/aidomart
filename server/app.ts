@@ -10,6 +10,17 @@ import { adminRouter } from './routes/admin.ts';
 import { promosRouter } from './routes/promos.ts';
 import { notificationsRouter } from './routes/notifications.ts';
 import { paymentsRouter } from './routes/payments.ts';
+import { db, getDbIndexCount } from './db.ts';
+import { getCacheBackendName } from './cache.ts';
+import { getJobQueueStats } from './jobs.ts';
+import { createRateLimiter } from './security.ts';
+
+const globalApiLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxAttempts: 240,
+  prefix: 'global_api',
+  skipAccountScope: true,
+});
 
 function normalizeNetlifyPath(rawUrl: string): string {
   const fnPrefix = '/.netlify/functions/api';
@@ -114,6 +125,41 @@ export function createApp() {
     res.setHeader('Expires', '0');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     next();
+  });
+
+  // Stateless health/readiness check for load balancers and monitoring
+  app.get('/api/health', (_req, res) => {
+    let dbOk = false;
+    try {
+      db.prepare(`SELECT 1 AS ok`).get();
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
+    const queue = getJobQueueStats();
+    const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    res.status(dbOk ? 200 : 503).json({
+      ok: dbOk,
+      status: dbOk ? 'healthy' : 'degraded',
+      uptimeSec: Math.round(process.uptime()),
+      storage: isServerless ? 'sqlite+netlify-blobs' : 'sqlite-local',
+      cacheBackend: getCacheBackendName(),
+      dbIndexes: dbOk ? getDbIndexCount() : 0,
+      queuePending: queue.pending,
+    });
+  });
+
+  // Global per-IP flood shield (skips health probe, Paystack webhook, and live rider GPS updates)
+  app.use('/api', (req, res, next) => {
+    const p = req.path;
+    if (
+      p === '/health' ||
+      p === '/payments/paystack/webhook' ||
+      p === '/marketplace/rider-trip/location'
+    ) {
+      return next();
+    }
+    return globalApiLimiter(req, res, next);
   });
 
   // Session & CSRF protection on API routes

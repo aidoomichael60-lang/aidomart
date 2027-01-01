@@ -1,6 +1,31 @@
 # Security Summary
 
-Following the Burp Suite security assessment across Buyer, Seller, and Administrator traffic on AIDOOMART, a full-stack audit and hardening pass was carried out across authentication, session management, role and object access control, order and payment integrity, private document storage, promo validation, notifications, and frontend communication.
+**Reviewed Files:** `server/app.ts`, `server/middleware.ts`, `server/security.ts`, `server/db.ts`, `server/paystack.ts`, `server/email.ts`, `server/geo.ts`, `server/routes/auth.ts`, `server/routes/admin.ts`, `server/routes/buyer.ts`, `server/routes/seller.ts`, `server/routes/marketplace.ts`, `server/routes/payments.ts`, `server/routes/promos.ts`, `server/routes/notifications.ts`, `src/components/LiveDeliveryMap.tsx`, `src/pages/AuthPages.tsx`, and locked dependencies (`bun audit`).
+
+**Issues Resolved:** 5 concrete hardening fixes applied in this review (zero high-risk open vulnerabilities found in app code; production environment variables should be confirmed in Netlify).
+
+### Issues Resolved
+
+| Issue | Severity | Where Fixed | Resolution |
+| --- | --- | --- | --- |
+| Unvalidated host/protocol headers in generated links | Medium | `server/middleware.ts`, `server/routes/marketplace.ts` | Restricted `getAppBaseUrl` to accept only `http`/`https` protocols and valid hostname formats, and updated the contact-form admin email link to use `getAppBaseUrl` instead of raw request headers. |
+| Inline script JSON escaping & redirect path check in Google sign-in popup | Low–Medium | `server/routes/auth.ts` | Escaped `<`, `>`, `&`, and line separators before placing JSON inside the popup `<script>` block and restricted `redirectPath` to single-leading-slash relative routes. |
+| Empty reference match in refund webhook lookup | Medium | `server/routes/payments.ts` | Guarded `refund.processed` and `refund.failed` lookups so empty `paystack_reference` or `paystack_refund_id` values can never match unrelated refund rows. |
+| Stale rider link access & referrer leakage on `/rider-trip` | Low–Medium | `server/routes/marketplace.ts` | Enforced active order status (`NOT IN ('Completed', 'Cancelled')`) inside `lookupActiveRiderTrip` and added `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow` headers on `GET /api/marketplace/rider-trip`. |
+| Uploaded file extension vs. detected file type mismatch | Low | `server/middleware.ts` | Normalized saved multipart upload extensions to match the canonical extension derived from verified magic-byte MIME detection. |
+
+### Safeguards Verified
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Dependencies (`bun audit`) | Verified | `0` known vulnerabilities across `350` locked packages. |
+| Hardcoded secrets | Verified | No literal API keys, tokens, or admin passwords in `server/` or `src/`; secrets load from environment variables. |
+| Role & admin oversight isolation | Verified | All `/api/admin/*` routes enforce `requireAuth` + `requireRole('admin')`; `/api/admin/oversight`, `/api/admin/admins*`, and `/api/admin/account/password` enforce `requireMainAdmin`. |
+| Payment & webhook integrity | Verified | Paystack webhooks verify HMAC-SHA512 signatures using constant-time comparison; checkout totals, discounts, and fees are calculated server-side. |
+| SQL & email HTML safety | Verified | Queries use parameterized prepared statements and user-supplied values inside email templates are HTML-escaped. |
+| Production env settings (`SESSION_SECRET`, `APP_URL`, `PAYSTACK_SECRET_KEY`, `BREVO_API_KEY`, `GOOGLE_CLIENT_SECRET`) | Needs Follow-Up | Confirm these environment variables are explicitly set in your Netlify dashboard for production hosting (local preview runs safely without exposing keys). |
+
+Following the earlier full-stack security assessment across Buyer, Seller, and Administrator traffic on AIDOOMART, the protections and remediations below remain active and verified:
 
 ## Verified Existing Protections
 
@@ -32,7 +57,7 @@ Following the Burp Suite security assessment across Buyer, Seller, and Administr
   - Restricted OAuth popup `postMessage` target and listener origins strictly to `window.location.origin`.
   - Updated `NotificationsContext` to pause polling when the browser tab is hidden, prevent overlapping requests, and poll every `12s` when visible.
 - **Browser Security Headers, Payment Rate Limiting & Strict Input Validation**:
-  - Added `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `X-Permitted-Cross-Domain-Policies: none`, and conditional HTTPS `Strict-Transport-Security` alongside `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: strict-origin-when-cross-origin`.
+  - Added `Permissions-Policy: camera=(), microphone=(), geolocation=(self)`, `X-Permitted-Cross-Domain-Policies: none`, and conditional HTTPS `Strict-Transport-Security` alongside `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: strict-origin-when-cross-origin`.
   - Added dedicated rate limiters on checkout (`checkoutLimiter`: `25` requests per 10 minutes) and online payment endpoints (`paymentLimiter`: `30` requests per 10 minutes on account resolution, initialization, verification, and status polling).
   - Enforced strict integer product IDs and cart quantities (`Number.isInteger(...)`) in `POST /api/orders/checkout` and `evaluateCartPromotions` to reject fractional or malformed quantities, and tightened online payment verification to reject `Cancelled` orders with strict 1-pesewa rounding tolerance.
   - Enforced safe URI scheme filtering (`http(s):`, `/`, or base64 image data URIs) inside `SafeAssetImage`, and removed all test phone numbers and test-mode hints from API responses and client components.
@@ -41,7 +66,15 @@ Following the Burp Suite security assessment across Buyer, Seller, and Administr
 
 ## PoC Verification
 
-All checks below were executed end-to-end against the live Express application (`createApp()`) and SQLite database, confirming clean rejection of unauthorized or tampered requests and zero leftover test records:
+### Latest Hardening Trace (Current Review)
+
+- **Host Header & Email Link Validation**: A request supplying a crafted `x-forwarded-host` value containing path/userinfo characters fails `SAFE_HOST_HEADER_RE` in `getAppBaseUrl(req)` and falls back to the configured `APP_URL`, `process.env.URL`, or `localhost:3000`. **Fix Verified.**
+- **OAuth Popup Script Escaping**: Any message containing `<`, `>`, `&`, or line-separator characters passed to `renderOAuthPopupResultHtml` is encoded via `safeJsonForInlineScript` (e.g., `\u003c`), and `redirectPath` values not starting with a single `/` normalize to `/`. **Fix Verified.**
+- **Refund Webhook Empty-Reference Guard**: In `POST /api/payments/paystack/webhook`, if a `refund.processed` or `refund.failed` payload omits `transaction_reference` while carrying `data.id`, only `rr.paystack_refund_id = ? AND rr.paystack_refund_id != ''` is queried — empty strings can never match unrelated rows. **Fix Verified.**
+- **Rider Trip Completed/Cancelled Guard & Privacy Headers**: `GET /api/marketplace/rider-trip` now filters out `Completed` and `Cancelled` orders inside SQL (`NOT IN ('Completed', 'Cancelled')`) and returns `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow`. **Fix Verified.**
+- **Upload Extension Normalization**: When `maybeMultipart` verifies a file header via `detectFileMagicMime`, any mismatched filename extension is renamed on disk to the canonical extension mapped from the verified MIME type (e.g., `.jpg`, `.png`, `.webp`, `.gif`, `.avif`, `.pdf`). **Fix Verified.**
+
+All earlier checks below were executed end-to-end against the live Express application (`createApp()`) and SQLite database, confirming clean rejection of unauthorized or tampered requests and zero leftover test records:
 
 1. **Administrator Dashboard Access Control (`/api/admin/bootstrap`)**:
    - Unauthenticated request -> `401 Unauthorized`

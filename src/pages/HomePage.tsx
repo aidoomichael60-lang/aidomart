@@ -528,6 +528,7 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   {promo.discountPercent ? (
                     <PromoTagGraphic
                       discountPercent={promo.discountPercent}
+                      title={promo.title}
                       size="sm"
                       className="float-right ml-2 mb-1"
                     />
@@ -537,11 +538,11 @@ export function HomePage({ onNavigate }: HomePageProps) {
                     {promo.title}
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600">{promo.description}</p>
-                  {promo.promoCode && (
-                    <p className="text-[11px] font-mono font-bold text-[#0B1F3A] bg-orange-50 border border-orange-200 rounded px-2 py-1 inline-block">
-                      Use code: {promo.promoCode}
+                  {promo.discountPercent ? (
+                    <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-1 inline-block">
+                      {promo.discountPercent}% OFF · Auto-applied, no code needed
                     </p>
-                  )}
+                  ) : null}
                   {promo.productId && (
                     <button
                       type="button"

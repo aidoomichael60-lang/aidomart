@@ -55,17 +55,45 @@ function autoEmitForMutation(url: string, method: string) {
   }
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 20000;
+const UPLOAD_REQUEST_TIMEOUT_MS = 45000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Please check your internet connection and try again.');
+  }
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('The connection timed out. Please check your network and try again.');
+    }
+    throw new Error('Network error. Please check your internet connection and try again.');
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 export async function apiRequest<T = any>(
   url: string,
   options: {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     body?: unknown;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const method = options.method || 'GET';
+  const timeoutMs = options.timeoutMs || DEFAULT_REQUEST_TIMEOUT_MS;
 
   const execute = async () => {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(options.headers || {}) };
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
@@ -73,13 +101,17 @@ export async function apiRequest<T = any>(
       headers['X-CSRF-Token'] = currentCsrfToken;
     }
 
-    return fetch(url, {
-      method,
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+    return fetchWithTimeout(
+      url,
+      {
+        method,
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      },
+      timeoutMs
+    );
   };
 
   let res = await execute();
@@ -118,13 +150,17 @@ export async function apiUpload<T = any>(url: string, formData: FormData): Promi
     if (currentCsrfToken) {
       headers['X-CSRF-Token'] = currentCsrfToken;
     }
-    return fetch(url, {
-      method: 'POST',
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-      body: formData,
-    });
+    return fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+        body: formData,
+      },
+      UPLOAD_REQUEST_TIMEOUT_MS
+    );
   };
 
   let res = await execute();

@@ -113,6 +113,16 @@ export const privateDocUpload = multer({
   },
 });
 
+const MIME_TO_CANONICAL_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+  'application/pdf': '.pdf',
+};
+
 function readFileHeaderBytes(filePath: string, length = 16): Buffer {
   const fd = fs.openSync(filePath, 'r');
   try {
@@ -166,6 +176,21 @@ export function maybeMultipart(
                 ? 'Invalid or corrupted image file signature. Only authentic JPG, PNG, WebP, GIF, or AVIF images are allowed.'
                 : 'Invalid or corrupted document file signature. Only authentic JPG, PNG, WebP, or PDF documents are allowed.',
           });
+        }
+        const canonicalExt = MIME_TO_CANONICAL_EXT[detectedMime];
+        if (canonicalExt && f.path) {
+          const currentExt = path.extname(f.path).toLowerCase();
+          if (currentExt !== canonicalExt && !(canonicalExt === '.jpg' && currentExt === '.jpeg')) {
+            const nextPath = f.path.slice(0, f.path.length - currentExt.length) + canonicalExt;
+            try {
+              fs.renameSync(f.path, nextPath);
+              f.path = nextPath;
+              f.filename = path.basename(nextPath);
+            } catch {
+              // keep verified original path if rename fails on virtual filesystem
+            }
+          }
+          f.mimetype = detectedMime;
         }
       }
       return next();
@@ -406,6 +431,8 @@ export function requireCsrf(req: Request, res: Response, next: NextFunction) {
   return next();
 }
 
+const SAFE_HOST_HEADER_RE = /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/;
+
 export function getAppBaseUrl(req: Request): string {
   const envAppUrl = (process.env.APP_URL || '').trim();
   if (
@@ -416,9 +443,12 @@ export function getAppBaseUrl(req: Request): string {
     return envAppUrl.replace(/\/+$/, '');
   }
   const fwdProto = (req.headers['x-forwarded-proto'] as string) || '';
-  const proto = fwdProto.split(',')[0].trim() || req.protocol || 'https';
+  const rawProto = (fwdProto.split(',')[0].trim() || req.protocol || 'https').toLowerCase();
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
   const fwdHost = (req.headers['x-forwarded-host'] as string) || '';
-  const host = fwdHost.split(',')[0].trim() || req.get('host') || '';
+  const rawHost = fwdHost.split(',')[0].trim() || req.get('host') || '';
+  const host =
+    rawHost && SAFE_HOST_HEADER_RE.test(rawHost) && !rawHost.includes('..') ? rawHost : '';
   if (host && !/\.amazonaws\.com$/i.test(host)) {
     return `${proto}://${host}`;
   }

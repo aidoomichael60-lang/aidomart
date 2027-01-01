@@ -46,10 +46,31 @@ import {
   parseQuantityTiersJson,
   sanitizeQuantityTiersInput,
 } from '../promoEngine.ts';
+import { invalidateMarketplaceCache } from '../cache.ts';
 
 export const sellerRouter = Router();
 
 sellerRouter.use(requireAuth, requireRole('seller'));
+
+sellerRouter.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    const p = req.path;
+    if (
+      p.startsWith('/products') ||
+      p.startsWith('/promotions') ||
+      p.startsWith('/storefront') ||
+      p.startsWith('/application') ||
+      p.startsWith('/reviews')
+    ) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          invalidateMarketplaceCache();
+        }
+      });
+    }
+  }
+  next();
+});
 
 const riderLinkLimiter = createRateLimiter({
   windowMs: 10 * 60 * 1000,

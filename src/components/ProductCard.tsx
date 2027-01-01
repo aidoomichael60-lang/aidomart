@@ -7,6 +7,7 @@ import { useWishlist } from '../context/WishlistContext';
 import { SafeAssetImage } from './SafeAssetImage';
 import { VerifiedBadge } from './VerifiedBadge';
 import { PromoTagGraphic } from './PromoTagGraphic';
+import { getCampaignTheme } from '../utils/campaignTheme';
 
 interface ProductCardProps {
   product: Product;
@@ -56,6 +57,8 @@ export function ProductCard({ product, onNavigate }: ProductCardProps) {
         {product.activePromo && (
           <PromoTagGraphic
             discountPercent={product.activePromo.discountPercent}
+            campaignType={product.activePromo.campaignType}
+            title={product.activePromo.title}
             size="sm"
             className="absolute top-2 left-2 z-10 pointer-events-none"
           />
@@ -160,8 +163,8 @@ export function ProductCard({ product, onNavigate }: ProductCardProps) {
                     GHS {product.price.toFixed(2)}
                   </span>
                 </div>
-                <p className="text-[10px] font-mono font-semibold text-[#0B1F3A] truncate">
-                  Code: {product.activePromo.code}
+                <p className="text-[10px] font-semibold text-emerald-700 truncate">
+                  {getCampaignTheme(product.activePromo.campaignType, product.activePromo.title).shortSaleLabel} · Auto-applied
                 </p>
               </>
             ) : (

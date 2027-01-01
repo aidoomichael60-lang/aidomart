@@ -7,6 +7,36 @@ declare global {
 
 const GA4_ID_PATTERN = /^G-[A-Z0-9]{4,20}$/;
 export const DEFAULT_GA_MEASUREMENT_ID = 'G-SDH8TNSES3';
+const COOKIE_CONSENT_KEY = 'aidomart_cookie_consent';
+
+export type CookieConsentChoice = 'accepted' | 'essential';
+
+export function getCookieConsent(): CookieConsentChoice | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const val = window.localStorage.getItem(COOKIE_CONSENT_KEY);
+    return val === 'accepted' || val === 'essential' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCookieConsent(choice: CookieConsentChoice) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(COOKIE_CONSENT_KEY, choice);
+  } catch {
+    // ignore storage errors
+  }
+  if (typeof window.gtag === 'function') {
+    window.gtag('consent', 'update', {
+      analytics_storage: choice === 'accepted' ? 'granted' : 'denied',
+      ad_storage: 'denied',
+      ad_user_data: 'denied',
+      ad_personalization: 'denied',
+    });
+  }
+}
 
 let activeMeasurementId: string | null = null;
 let lastTrackedPage: string | null = null;
@@ -86,14 +116,19 @@ export function getActiveMeasurementId(): string | null {
 }
 
 function emitEvent(eventName: string, params?: Record<string, unknown>) {
-  if (!activeMeasurementId || typeof window === 'undefined' || typeof window.gtag !== 'function') {
+  if (
+    !activeMeasurementId ||
+    typeof window === 'undefined' ||
+    typeof window.gtag !== 'function' ||
+    getCookieConsent() !== 'accepted'
+  ) {
     return;
   }
   window.gtag('event', eventName, params || {});
 }
 
 export function trackPageView(pathAndQuery: string) {
-  if (!activeMeasurementId || typeof window === 'undefined') return;
+  if (!activeMeasurementId || typeof window === 'undefined' || getCookieConsent() !== 'accepted') return;
   const cleanPath = pathAndQuery.startsWith('/') ? pathAndQuery : `/${pathAndQuery}`;
   if (lastTrackedPage === cleanPath) return;
   lastTrackedPage = cleanPath;

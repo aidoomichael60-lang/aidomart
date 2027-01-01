@@ -11,6 +11,8 @@ import {
 } from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, requireAuth, requireRole } from '../middleware.ts';
+import { enqueueJob } from '../jobs.ts';
+import { invalidateMarketplaceCache } from '../cache.ts';
 import {
   attachActivePromosToProducts,
   evaluateCartPromotions,
@@ -34,6 +36,15 @@ const checkoutLimiter = createRateLimiter({
   maxAttempts: 25,
   prefix: 'checkout',
 });
+
+const SAFE_IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,100}$/;
+const inFlightCheckouts = new Map<string, Promise<{ status: number; body: Record<string, any> }>>();
+
+function normalizeIdempotencyKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return SAFE_IDEMPOTENCY_KEY_RE.test(trimmed) ? trimmed : null;
+}
 
 function formatOrderDetail(orderRow: Record<string, any>) {
   const items = db
@@ -258,6 +269,34 @@ buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('
     }
     if (fulfillmentMethod === 'Delivery' && !deliveryAddress) {
       return res.status(400).json({ error: 'Please enter a delivery address.' });
+    }
+
+    const rawIdempotencyKey =
+      req.headers['x-idempotency-key'] ?? req.body?.idempotencyKey ?? null;
+    const idempotencyKey = normalizeIdempotencyKey(rawIdempotencyKey);
+    const lockKey = idempotencyKey ? `${buyer.id}:${idempotencyKey}` : null;
+
+    if (lockKey) {
+      const existingPromise = inFlightCheckouts.get(lockKey);
+      if (existingPromise) {
+        const shared = await existingPromise;
+        return res.status(shared.status).json(shared.body);
+      }
+
+      const cachedRow = db
+        .prepare(
+          `SELECT response_json FROM checkout_idempotency
+           WHERE idempotency_key = ? AND buyer_id = ?`
+        )
+        .get(idempotencyKey, buyer.id) as { response_json: string } | undefined;
+      if (cachedRow) {
+        try {
+          const parsed = JSON.parse(cachedRow.response_json);
+          return res.status(200).json({ ...parsed, deduplicated: true });
+        } catch {
+          // fall through to normal checkout if stored JSON was somehow malformed
+        }
+      }
     }
 
     const checkoutBatchRef = `BATCH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
@@ -496,81 +535,120 @@ buyerRouter.post('/orders/checkout', checkoutLimiter, requireAuth, requireRole('
       }
     });
 
-    tx();
+    const runCheckout = async (): Promise<{ status: number; body: Record<string, any> }> => {
+      tx();
 
-    // Dispatch genuine Brevo emails outside SQLite transaction
-    const baseUrl = getAppBaseUrl(req);
-    const emailResults: Array<{ target: string; delivered: boolean; status: string }> = [];
+      // Enqueue genuine Brevo emails into the persistent background job queue so checkout responds immediately
+      const baseUrl = getAppBaseUrl(req);
+      const emailResults: Array<{ target: string; delivered: boolean; status: string }> = [];
 
-    for (const ord of createdOrdersInfo) {
-      const itemsRowsHtml = ord.items
-        .map(
-          (i) =>
-            `<li><strong>${escapeHtml(i.title)}</strong>${i.selectedVariation ? ` (${escapeHtml(i.selectedVariation)})` : ''} × ${i.quantity} — GHS ${i.finalLineTotal.toFixed(2)}${i.discountAmount > 0 ? ` <em>(${i.discountPercent}% off via ${escapeHtml(i.appliedPromoCode || '')})</em>` : ''}</li>`
-        )
-        .join('');
+      for (const ord of createdOrdersInfo) {
+        const itemsRowsHtml = ord.items
+          .map(
+            (i) =>
+              `<li><strong>${escapeHtml(i.title)}</strong>${i.selectedVariation ? ` (${escapeHtml(i.selectedVariation)})` : ''} × ${i.quantity} — GHS ${i.finalLineTotal.toFixed(2)}${i.discountAmount > 0 ? ` <em>(${i.discountPercent}% off via ${escapeHtml(i.appliedPromoCode || '')})</em>` : ''}</li>`
+          )
+          .join('');
 
-      // Email to Seller
-      const sellerMail = await sendTransactionalEmail({
-        toEmail: ord.sellerEmail,
-        toName: ord.sellerBusinessName,
-        subject: `New AIDOOMART Order ${ord.orderReference}`,
-        eventType: 'seller_new_order',
-        dedupKey: `seller_order_${ord.orderReference}`,
-        headline: `New Order Received: ${ord.orderReference}`,
-        bodyHtml: `
-          <p>A buyer has placed a new order with <strong>${escapeHtml(ord.sellerBusinessName)}</strong>.</p>
-          <p><strong>Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
-             <strong>Buyer:</strong> ${escapeHtml(buyer.fullName)} (${escapeHtml(buyerPhone)})<br/>
-             <strong>Fulfilment:</strong> ${escapeHtml(fulfillmentMethod)} ${deliveryAddress ? `— ${escapeHtml(deliveryAddress)}` : ''}<br/>
-             <strong>Items Subtotal:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
-          <ul>${itemsRowsHtml}</ul>
-          <p>Once the buyer completes online payment and clicks <em>Check Status</em>, open <strong>Payments &amp; Payouts</strong> in your Seller Dashboard to confirm receipt and accept the order.</p>
-        `,
-        ctaLabel: 'Review Order in Seller Dashboard',
-        ctaUrl: `${baseUrl}/seller-dashboard?tab=payments`,
-      });
-      emailResults.push({ target: `seller:${ord.orderReference}`, delivered: sellerMail.delivered, status: sellerMail.status });
+        enqueueJob({
+          type: 'send_email',
+          dedupKey: `seller_order_${ord.orderReference}`,
+          payload: {
+            toEmail: ord.sellerEmail,
+            toName: ord.sellerBusinessName,
+            subject: `New AIDOOMART Order ${ord.orderReference}`,
+            eventType: 'seller_new_order',
+            dedupKey: `seller_order_${ord.orderReference}`,
+            headline: `New Order Received: ${ord.orderReference}`,
+            bodyHtml: `
+            <p>A buyer has placed a new order with <strong>${escapeHtml(ord.sellerBusinessName)}</strong>.</p>
+            <p><strong>Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
+               <strong>Buyer:</strong> ${escapeHtml(buyer.fullName)} (${escapeHtml(buyerPhone)})<br/>
+               <strong>Fulfilment:</strong> ${escapeHtml(fulfillmentMethod)} ${deliveryAddress ? `— ${escapeHtml(deliveryAddress)}` : ''}<br/>
+               <strong>Items Subtotal:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
+            <ul>${itemsRowsHtml}</ul>
+            <p>Once the buyer completes online payment and clicks <em>Check Status</em>, open <strong>Payments &amp; Payouts</strong> in your Seller Dashboard to confirm receipt and accept the order.</p>
+          `,
+            ctaLabel: 'Review Order in Seller Dashboard',
+            ctaUrl: `${baseUrl}/seller-dashboard?tab=payments`,
+          },
+        });
+        emailResults.push({ target: `seller:${ord.orderReference}`, delivered: true, status: 'queued' });
 
-      // Email to Buyer
-      const buyerMail = await sendTransactionalEmail({
-        toEmail: buyer.email,
-        toName: buyer.fullName,
-        subject: `AIDOOMART Order Created — ${ord.orderReference}`,
-        eventType: 'buyer_order_confirmation',
-        dedupKey: `buyer_order_${ord.orderReference}`,
-        headline: `Order Created: ${ord.orderReference}`,
-        bodyHtml: `
-          <p>Hello ${escapeHtml(buyer.fullName)},</p>
-          <p>Thank you for ordering from <strong>${escapeHtml(ord.sellerBusinessName)}</strong> on AIDOOMART.</p>
-          <p><strong>Unique Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
-             <strong>Order Total:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
-          <ul>${itemsRowsHtml}</ul>
-          <p>Open your order page to complete payment via Mobile Money or Card. After entering your MoMo PIN, click <em>"I Have Made Payment — Check Status"</em> so your seller can confirm receipt.</p>
-        `,
-        ctaLabel: 'Complete Online Payment',
-        ctaUrl: `${baseUrl}/buyer-dashboard/orders/${ord.orderId}`,
-      });
-      emailResults.push({ target: `buyer:${ord.orderReference}`, delivered: buyerMail.delivered, status: buyerMail.status });
+        enqueueJob({
+          type: 'send_email',
+          dedupKey: `buyer_order_${ord.orderReference}`,
+          payload: {
+            toEmail: buyer.email,
+            toName: buyer.fullName,
+            subject: `AIDOOMART Order Created — ${ord.orderReference}`,
+            eventType: 'buyer_order_confirmation',
+            dedupKey: `buyer_order_${ord.orderReference}`,
+            headline: `Order Created: ${ord.orderReference}`,
+            bodyHtml: `
+            <p>Hello ${escapeHtml(buyer.fullName)},</p>
+            <p>Thank you for ordering from <strong>${escapeHtml(ord.sellerBusinessName)}</strong> on AIDOOMART.</p>
+            <p><strong>Unique Order Reference:</strong> ${escapeHtml(ord.orderReference)}<br/>
+               <strong>Order Total:</strong> GHS ${ord.totalAmount.toFixed(2)}</p>
+            <ul>${itemsRowsHtml}</ul>
+            <p>Open your order page to complete payment via Mobile Money or Card. After entering your MoMo PIN, click <em>"I Have Made Payment — Check Status"</em> so your seller can confirm receipt.</p>
+          `,
+            ctaLabel: 'Complete Online Payment',
+            ctaUrl: `${baseUrl}/buyer-dashboard/orders/${ord.orderId}`,
+          },
+        });
+        emailResults.push({ target: `buyer:${ord.orderReference}`, delivered: true, status: 'queued' });
+      }
+      invalidateMarketplaceCache();
+
+      const responseBody = {
+        message:
+          createdOrdersInfo.length > 1
+            ? `Created ${createdOrdersInfo.length} seller-specific orders. Complete online Mobile Money / Card payment for each order below.`
+            : 'Order created successfully. Complete your online Mobile Money / Card payment below.',
+        checkoutBatchRef,
+        orders: createdOrdersInfo.map((o) => ({
+          orderId: o.orderId,
+          orderReference: o.orderReference,
+          sellerBusinessName: o.sellerBusinessName,
+          totalAmount: o.totalAmount,
+          processingFeeAmount: o.processingFeeAmount,
+          totalPayableWithFee: o.totalPayableWithFee,
+          paystackReady: o.paystackReady,
+        })),
+        emailResults,
+      };
+
+      if (idempotencyKey) {
+        try {
+          db.prepare(
+            `DELETE FROM checkout_idempotency WHERE created_at < datetime('now', '-7 days')`
+          ).run();
+          db.prepare(
+            `INSERT OR IGNORE INTO checkout_idempotency (idempotency_key, buyer_id, checkout_batch_ref, response_json)
+             VALUES (?, ?, ?, ?)`
+          ).run(idempotencyKey, buyer.id, checkoutBatchRef, JSON.stringify(responseBody));
+        } catch {
+          // Non-fatal: order is already safely committed
+        }
+      }
+
+      return { status: 201, body: responseBody };
+    };
+
+    if (lockKey) {
+      const promise = runCheckout();
+      inFlightCheckouts.set(lockKey, promise);
+      try {
+        const result = await promise;
+        return res.status(result.status).json(result.body);
+      } finally {
+        inFlightCheckouts.delete(lockKey);
+      }
     }
 
-    return res.status(201).json({
-      message:
-        createdOrdersInfo.length > 1
-          ? `Created ${createdOrdersInfo.length} seller-specific orders. Complete online Mobile Money / Card payment for each order below.`
-          : 'Order created successfully. Complete your online Mobile Money / Card payment below.',
-      checkoutBatchRef,
-      orders: createdOrdersInfo.map((o) => ({
-        orderId: o.orderId,
-        orderReference: o.orderReference,
-        sellerBusinessName: o.sellerBusinessName,
-        totalAmount: o.totalAmount,
-        processingFeeAmount: o.processingFeeAmount,
-        totalPayableWithFee: o.totalPayableWithFee,
-        paystackReady: o.paystackReady,
-      })),
-      emailResults,
-    });
+    const result = await runCheckout();
+    return res.status(result.status).json(result.body);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to place order.';
     return res.status(400).json({ error: msg });
@@ -587,7 +665,8 @@ buyerRouter.get('/buyer/orders', requireAuth, requireRole('buyer'), (req: Reques
        FROM orders o
        JOIN seller_profiles sp ON sp.user_id = o.seller_id
        WHERE o.buyer_id = ? AND COALESCE(o.buyer_hidden, 0) = 0
-       ORDER BY o.created_at DESC`
+       ORDER BY o.created_at DESC
+       LIMIT 100`
     )
     .all(req.authUser!.id) as Record<string, any>[];
 
@@ -1602,7 +1681,7 @@ buyerRouter.get('/buyer/wishlist', requireAuth, requireRole('buyer'), (req: Requ
     savedAt: String(row.savedAt),
   }));
 
-  const withPromos = attachActivePromosToProducts(baseFormatted).map((item) => {
+  const withPromos = attachActivePromosToProducts(baseFormatted, buyerId).map((item) => {
     const priceDropAmount = Number(Math.max(0, item.savedPrice - item.price).toFixed(2));
     return {
       ...item,

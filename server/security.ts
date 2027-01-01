@@ -203,6 +203,7 @@ export function verifySessionCookie(rawValue: string | undefined): string | null
   if (idx <= 0) return null;
   const sessionId = rawValue.slice(0, idx);
   const sig = rawValue.slice(idx + 1);
+  if (!/^[0-9a-f]{64}$/i.test(sig)) return null;
   const expected = crypto
     .createHmac('sha256', getSessionSecret())
     .update(sessionId)
@@ -301,12 +302,43 @@ interface RateBucket {
   resetAt: number;
 }
 
+const MAX_RATE_BUCKETS = 5000;
+const SAFE_IP_RE = /^[0-9a-fA-F:.]{3,45}$/;
+
+export function getClientIp(req: Request): string {
+  if (process.env.TRUST_CLOUDFLARE === 'true') {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string') {
+      const trimmed = cfIp.trim();
+      if (SAFE_IP_RE.test(trimmed)) return trimmed;
+    }
+  }
+  const fallback = req.ip || req.socket.remoteAddress || 'unknown';
+  return String(fallback).slice(0, 64);
+}
+
 export function createRateLimiter(options: {
   windowMs: number;
   maxAttempts: number;
   prefix: string;
+  skipAccountScope?: boolean;
 }) {
   const buckets = new Map<string, RateBucket>();
+
+  function pruneBuckets(now: number) {
+    if (buckets.size <= 1000) return;
+    for (const [k, v] of buckets.entries()) {
+      if (v.resetAt <= now) buckets.delete(k);
+    }
+    if (buckets.size > MAX_RATE_BUCKETS) {
+      let toDelete = buckets.size - MAX_RATE_BUCKETS;
+      for (const k of buckets.keys()) {
+        buckets.delete(k);
+        toDelete -= 1;
+        if (toDelete <= 0) break;
+      }
+    }
+  }
 
   function consumeBucket(key: string, max: number, now: number): number | null {
     const existing = buckets.get(key);
@@ -323,13 +355,21 @@ export function createRateLimiter(options: {
 
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
-    if (buckets.size > 1000) {
-      for (const [k, v] of buckets.entries()) {
-        if (v.resetAt <= now) buckets.delete(k);
+    pruneBuckets(now);
+
+    const ip = getClientIp(req);
+
+    if (options.skipAccountScope) {
+      const wait = consumeBucket(`${options.prefix}:ip:${ip}`, options.maxAttempts, now);
+      if (wait !== null) {
+        res.setHeader('Retry-After', String(wait));
+        return res.status(429).json({
+          error: `Too many requests. Please wait ${wait} seconds before trying again.`,
+        });
       }
+      return next();
     }
 
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const emailPart =
       typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
 
@@ -337,6 +377,7 @@ export function createRateLimiter(options: {
     const ipCap = Math.max(options.maxAttempts * 3, options.maxAttempts + 10);
     const ipWait = consumeBucket(`${options.prefix}:ip:${ip}`, ipCap, now);
     if (ipWait !== null) {
+      res.setHeader('Retry-After', String(ipWait));
       return res.status(429).json({
         error: `Too many requests. Please wait ${ipWait} seconds before trying again.`,
       });
@@ -345,6 +386,7 @@ export function createRateLimiter(options: {
     const scopedKey = `${options.prefix}:${ip}:${emailPart}`;
     const scopedWait = consumeBucket(scopedKey, options.maxAttempts, now);
     if (scopedWait !== null) {
+      res.setHeader('Retry-After', String(scopedWait));
       return res.status(429).json({
         error: `Too many requests. Please wait ${scopedWait} seconds before trying again.`,
       });

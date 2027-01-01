@@ -53,6 +53,7 @@ import { SellerAgreementCard } from '../components/SellerAgreementCard';
 import { SellerAnalyticsPanel } from '../components/SellerAnalyticsPanel';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
 import { LiveDeliveryMap } from '../components/LiveDeliveryMap';
+import { DeleteAccountCard } from '../components/DeleteAccountCard';
 import { useLoginGreeting } from '../utils/greeting';
 
 interface SellerDashboardProps {
@@ -1968,6 +1969,14 @@ export function SellerDashboard({ initialQuery, onNavigate }: SellerDashboardPro
               </div>
             </div>
           </div>
+
+          <DeleteAccountCard
+            role="seller"
+            onDeleted={async () => {
+              await refreshUser();
+              onNavigate('/');
+            }}
+          />
         </div>
       )}
 

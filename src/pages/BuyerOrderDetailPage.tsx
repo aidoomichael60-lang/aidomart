@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -58,6 +58,17 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   const [checkoutRedirectUrl, setCheckoutRedirectUrl] = useState('');
   const [orderActionMsg, setOrderActionMsg] = useState('');
   const [orderActionErr, setOrderActionErr] = useState('');
+  const payingRef = useRef(false);
+
+  // Reset stuck payment button state when returning via browser Back (bfcache)
+  useEffect(() => {
+    const handlePageShow = () => {
+      payingRef.current = false;
+      setPayingPaystack(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
 
   const loadOrder = useCallback(async (silent = false) => {
     if (!Number.isFinite(orderId) || orderId <= 0) {
@@ -303,6 +314,8 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
   };
 
   const handlePayWithPaystack = async () => {
+    if (payingRef.current) return;
+    payingRef.current = true;
     setPaystackVerifyErr('');
     setPaystackPendingMsg('');
     setPayingPaystack(true);
@@ -323,6 +336,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
         try {
           window.top?.location.assign(res.authorizationUrl);
         } catch {
+          payingRef.current = false;
           setPayingPaystack(false);
         }
       } else {
@@ -330,6 +344,7 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
       }
     } catch (err: any) {
       setPaystackVerifyErr(err?.message || 'Unable to launch online payment.');
+      payingRef.current = false;
       setPayingPaystack(false);
     }
   };
@@ -658,8 +673,16 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                       </p>
                       {hasItemDiscount ? (
                         <p className="text-[11px] font-semibold text-emerald-700 mt-0.5 tabular-nums">
-                          Promo {item.promoCodeUsed || ''} ({item.discountPercent}% off: -GHS{' '}
-                          {Number(item.discountAmount).toFixed(2)})
+                          {item.promoCodeUsed === 'GENERAL SALE'
+                            ? 'General Sale'
+                            : item.promoCodeUsed === 'WELCOME SALE'
+                              ? 'Welcome Discount'
+                              : item.promoCodeUsed === 'SITE SALE'
+                                ? 'Site Sale'
+                                : item.promoCodeUsed?.startsWith('BULK-')
+                                  ? `Bulk Tier (${item.promoCodeUsed.replace('BULK-', '')})`
+                                  : `Promo ${item.promoCodeUsed || ''}`}{' '}
+                          ({item.discountPercent}% off: -GHS {Number(item.discountAmount).toFixed(2)})
                         </p>
                       ) : (
                         order.discountAmount > 0 && (
@@ -691,12 +714,18 @@ export function BuyerOrderDetailPage({ orderId, onNavigate }: BuyerOrderDetailPa
                   </div>
                   <div className="flex justify-between text-emerald-700 font-medium">
                     <span>
-                      Promo Discount (
-                      {order.promoCodeUsed
-                        ? order.discountPercent > 0
-                          ? `${order.promoCodeUsed} · ${order.discountPercent}%`
-                          : order.promoCodeUsed
-                        : `${order.discountPercent}%`}
+                      Discount (
+                      {order.promoCodeUsed === 'GENERAL SALE'
+                        ? `General Sale · ${order.discountPercent}%`
+                        : order.promoCodeUsed === 'WELCOME SALE'
+                          ? `Welcome Discount · ${order.discountPercent}%`
+                          : order.promoCodeUsed === 'SITE SALE'
+                            ? `Site Sale · ${order.discountPercent}%`
+                            : order.promoCodeUsed
+                              ? order.discountPercent > 0
+                                ? `${order.promoCodeUsed} · ${order.discountPercent}%`
+                                : order.promoCodeUsed
+                              : `${order.discountPercent}%`}
                       )
                     </span>
                     <span className="font-mono tabular-nums">-GHS {order.discountAmount.toFixed(2)}</span>

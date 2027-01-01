@@ -16,6 +16,7 @@ interface AppliedPromoInfo {
   campaignType: string;
   discountPercent: number;
   firstTimeOnly: boolean;
+  isAutomatic?: boolean;
   appliesTo: 'all' | 'selected';
   sellerId: number;
   sellerBusinessName: string;
@@ -31,7 +32,7 @@ interface EvaluatedLineItem {
   originalLineTotal: number;
   appliedPromoCode: string | null;
   appliedPromoTitle: string | null;
-  discountSource?: 'promo' | 'quantity_tier' | null;
+  discountSource?: 'promo' | 'auto_sale' | 'platform_campaign' | 'quantity_tier' | null;
   discountPercent: number;
   discountAmount: number;
   finalLineTotal: number;
@@ -50,10 +51,25 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
   } = useCart();
 
   const beginCheckoutTrackedRef = useRef(false);
+  const submittingOrderRef = useRef(false);
+  const payingOrderRef = useRef<number | null>(null);
+  const idempotencyKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
   useEffect(() => {
     refreshAvailability();
   }, [refreshAvailability]);
+
+  // Reset stuck payment button state when returning via browser Back (bfcache)
+  useEffect(() => {
+    const handlePageShow = () => {
+      payingOrderRef.current = null;
+      setPayingOrderId(null);
+      submittingOrderRef.current = false;
+      setSubmitting(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
 
   useEffect(() => {
     if (!beginCheckoutTrackedRef.current && items.length > 0) {
@@ -252,6 +268,11 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
     );
   }, [evaluatedItems]);
 
+  const manualAppliedPromos = useMemo(
+    () => appliedPromos.filter((ap) => !ap.isAutomatic),
+    [appliedPromos]
+  );
+
   const displaySubtotal = serverTotals ? serverTotals.subtotalAmount : subtotal;
   const discountAmount = serverTotals ? serverTotals.discountAmount : 0;
   const finalTotal = serverTotals ? serverTotals.finalTotalAmount : subtotal;
@@ -284,9 +305,32 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingOrderRef.current) return;
+    submittingOrderRef.current = true;
     setError('');
     setSubmitting(true);
     try {
+      const payloadItems = items.map((it) => ({
+        productId: it.product.id,
+        quantity: it.quantity,
+        selectedVariation: it.selectedVariation,
+      }));
+      const sig = JSON.stringify({
+        items: payloadItems,
+        fulfillmentMethod,
+        buyerPhone: buyerPhone.trim(),
+        deliveryAddress: deliveryAddress.trim(),
+        deliveryNotes: deliveryNotes.trim(),
+        promoCodes: appliedCodes,
+      });
+      if (!idempotencyKeyRef.current || idempotencyKeyRef.current.sig !== sig) {
+        const rand =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+        idempotencyKeyRef.current = { sig, key: `chk_${rand}` };
+      }
+
       const res = await apiRequest<{
         message: string;
         orders: Array<{
@@ -298,17 +342,15 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
         }>;
       }>('/api/orders/checkout', {
         method: 'POST',
+        headers: { 'X-Idempotency-Key': idempotencyKeyRef.current.key },
         body: {
-          items: items.map((it) => ({
-            productId: it.product.id,
-            quantity: it.quantity,
-            selectedVariation: it.selectedVariation,
-          })),
+          items: payloadItems,
           fulfillmentMethod,
           buyerPhone,
           deliveryAddress,
           deliveryNotes,
           promoCodes: appliedCodes,
+          idempotencyKey: idempotencyKeyRef.current.key,
         },
       });
       const placed = res.orders || [];
@@ -330,15 +372,19 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
           })),
         });
       }
+      idempotencyKeyRef.current = null;
       clearCart();
     } catch (err: any) {
       setError(err.message || 'Unable to place order.');
     } finally {
+      submittingOrderRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handlePayWithPaystack = async (orderId: number) => {
+    if (payingOrderRef.current !== null) return;
+    payingOrderRef.current = orderId;
     setPaystackError('');
     setPayingOrderId(orderId);
     try {
@@ -361,6 +407,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
         try {
           window.top?.location.assign(res.authorizationUrl);
         } catch {
+          payingOrderRef.current = null;
           setPayingOrderId(null);
         }
       } else {
@@ -368,6 +415,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
       }
     } catch (err: any) {
       setPaystackError(err?.message || 'Unable to start online checkout.');
+      payingOrderRef.current = null;
       setPayingOrderId(null);
     }
   };
@@ -694,7 +742,11 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                               <span className="font-semibold text-emerald-700 min-w-0">
                                 {ev.discountSource === 'quantity_tier'
                                   ? `Bulk Tier (${ev.quantity}+ units): ${ev.discountPercent}% OFF`
-                                  : `Promo ${ev.appliedPromoCode}: ${ev.discountPercent}% OFF`}
+                                  : ev.discountSource === 'platform_campaign'
+                                    ? `${ev.appliedPromoTitle || 'Special Sale'} (${ev.discountPercent}% OFF · Auto-applied)`
+                                    : ev.discountSource === 'auto_sale'
+                                      ? `General Sale (${ev.discountPercent}% OFF · Auto-applied)`
+                                      : `Promo ${ev.appliedPromoCode}: ${ev.discountPercent}% OFF`}
                               </span>
                               <span className="font-mono text-emerald-700 tabular-nums shrink-0">
                                 -GHS {ev.discountAmount.toFixed(2)}
@@ -714,11 +766,11 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
             ))}
           </div>
 
-          {/* Seller-Controlled Promo Code Entry — only rendered when an active promo applies to cart */}
-          {(hasAvailablePromo || appliedPromos.length > 0) && (
+          {/* Seller-Controlled Private Promo Code Entry — only rendered when a private code promo applies to cart */}
+          {(hasAvailablePromo || manualAppliedPromos.length > 0) && (
             <div className="pt-4 border-t border-slate-200 space-y-2.5 min-w-0">
               <label htmlFor="checkout-promo-input" className="block text-xs font-semibold text-slate-700">
-                Enter Promo Code
+                Have a Private Promo Code?
               </label>
               <div className="flex gap-2 min-w-0">
                 <div className="relative flex-1 min-w-0">
@@ -734,7 +786,7 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                         handleValidatePromo();
                       }
                     }}
-                    placeholder="Enter Promo Code"
+                    placeholder="Enter Private Code"
                     className="w-full min-w-0 pl-9 pr-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono uppercase"
                   />
                 </div>
@@ -753,9 +805,9 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
                 </p>
               )}
 
-              {appliedPromos.length > 0 && (
+              {manualAppliedPromos.length > 0 && (
                 <div className="space-y-1.5">
-                  {appliedPromos.map((ap) => (
+                  {manualAppliedPromos.map((ap) => (
                     <div
                       key={ap.promoCodeId}
                       className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-xs text-emerald-800"
@@ -788,11 +840,13 @@ export function CheckoutPage({ onNavigate }: CheckoutPageProps) {
               <span className="font-mono tabular-nums">GHS {displaySubtotal.toFixed(2)}</span>
             </div>
             {appliedPromos.map((ap) => (
-              <div key={ap.promoCodeId} className="flex justify-between text-emerald-700 text-xs">
-                <span>
-                  Discount ({ap.code} · {ap.discountPercent}% off)
+              <div key={`${ap.isAutomatic ? 'auto' : 'code'}-${ap.promoCodeId}`} className="flex justify-between gap-2 text-emerald-700 text-xs">
+                <span className="min-w-0">
+                  {ap.isAutomatic
+                    ? `${ap.title} (${ap.discountPercent}% off · Auto-applied)`
+                    : `Discount (${ap.code} · ${ap.discountPercent}% off)`}
                 </span>
-                <span className="font-mono tabular-nums">-GHS {ap.totalDiscount.toFixed(2)}</span>
+                <span className="font-mono tabular-nums shrink-0">-GHS {ap.totalDiscount.toFixed(2)}</span>
               </div>
             ))}
             {bulkSavingsTotal > 0 && (

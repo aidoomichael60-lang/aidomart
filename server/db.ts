@@ -8,9 +8,11 @@ export const IS_SERVERLESS = Boolean(
   process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
 );
 
-export const DB_PATH = IS_SERVERLESS
-  ? path.join('/tmp', 'aidomart.db')
-  : path.join(process.cwd(), 'aidomart.db');
+export const DB_PATH = process.env.AIDOMART_DB_PATH
+  ? path.resolve(process.env.AIDOMART_DB_PATH)
+  : IS_SERVERLESS
+    ? path.join('/tmp', 'aidomart.db')
+    : path.join(process.cwd(), 'aidomart.db');
 
 export const SINGLE_ADMIN_EMAIL = 'aidoomichael60@gmail.com';
 
@@ -519,6 +521,75 @@ export function initDatabase() {
       updated_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS platform_campaigns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      campaign_type TEXT NOT NULL DEFAULT 'Newcomer Welcome',
+      discount_percent REAL NOT NULL CHECK (discount_percent > 0 AND discount_percent <= 90),
+      audience TEXT NOT NULL DEFAULT 'new_buyers' CHECK (audience IN ('new_buyers', 'all_buyers')),
+      new_account_days INTEGER NOT NULL DEFAULT 30,
+      max_orders_per_buyer INTEGER NOT NULL DEFAULT 1,
+      min_order_amount REAL NOT NULL DEFAULT 0,
+      max_discount_amount REAL NOT NULL DEFAULT 0,
+      starts_at TEXT,
+      expires_at TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_oversight_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      actor_name TEXT NOT NULL DEFAULT '',
+      actor_email TEXT NOT NULL DEFAULT '',
+      actor_is_main_admin INTEGER NOT NULL DEFAULT 0,
+      category TEXT NOT NULL DEFAULT 'general',
+      action_type TEXT NOT NULL,
+      target_type TEXT NOT NULL DEFAULT '',
+      target_id TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS background_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      job_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      dedup_key TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      last_error TEXT,
+      run_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS checkout_idempotency (
+      idempotency_key TEXT PRIMARY KEY,
+      buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      checkout_batch_ref TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS review_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
+      reporter_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reporter_key TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'Reviewed', 'Dismissed')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(review_id, reporter_key)
+    );
   `);
 
   // Safe schema migrations for existing SQLite databases
@@ -528,6 +599,15 @@ export function initDatabase() {
   }
   if (!userCols.includes('created_by_admin_id')) {
     db.exec(`ALTER TABLE users ADD COLUMN created_by_admin_id INTEGER;`);
+  }
+  if (!userCols.includes('failed_login_attempts')) {
+    db.exec(`ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!userCols.includes('login_locked_until')) {
+    db.exec(`ALTER TABLE users ADD COLUMN login_locked_until TEXT;`);
+  }
+  if (!userCols.includes('login_lock_level')) {
+    db.exec(`ALTER TABLE users ADD COLUMN login_lock_level INTEGER NOT NULL DEFAULT 0;`);
   }
 
   const sellerProfileCols = (db.prepare(`PRAGMA table_info(seller_profiles)`).all() as Array<{ name: string }>).map(
@@ -705,6 +785,10 @@ export function initDatabase() {
     { col: 'campaign_type', def: `TEXT NOT NULL DEFAULT 'General Promotion'` },
     { col: 'applies_to', def: `TEXT NOT NULL DEFAULT 'all'` },
     { col: 'first_time_only', def: `INTEGER NOT NULL DEFAULT 0` },
+    { col: 'new_account_days', def: `INTEGER NOT NULL DEFAULT 30` },
+    { col: 'min_order_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'max_discount_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'is_automatic', def: `INTEGER NOT NULL DEFAULT 0` },
     { col: 'seller_id', def: `INTEGER REFERENCES users(id) ON DELETE CASCADE` },
     { col: 'updated_at', def: `TEXT NOT NULL DEFAULT ''` },
   ];
@@ -715,6 +799,19 @@ export function initDatabase() {
   }
   db.exec(`UPDATE promo_codes SET seller_id = created_by_user_id WHERE seller_id IS NULL;`);
   db.exec(`UPDATE promo_codes SET updated_at = created_at WHERE updated_at = '';`);
+
+  const platformCampaignCols = (
+    db.prepare(`PRAGMA table_info(platform_campaigns)`).all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  const missingPlatformCampaignCols: Array<{ col: string; def: string }> = [
+    { col: 'min_order_amount', def: `REAL NOT NULL DEFAULT 0` },
+    { col: 'max_discount_amount', def: `REAL NOT NULL DEFAULT 0` },
+  ];
+  for (const { col, def } of missingPlatformCampaignCols) {
+    if (!platformCampaignCols.includes(col)) {
+      db.exec(`ALTER TABLE platform_campaigns ADD COLUMN ${col} ${def};`);
+    }
+  }
 
   const reviewCols = (db.prepare(`PRAGMA table_info(reviews)`).all() as Array<{ name: string }>).map(
     (c) => c.name
@@ -851,6 +948,82 @@ export function initDatabase() {
       );
     }
   }
+
+  // Performance indexes for high-traffic marketplace, dashboard, queue, and tracking queries
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_known_devices_user ON known_devices(user_id);
+    CREATE INDEX IF NOT EXISTS idx_verification_tokens_lookup ON verification_tokens(user_id, purpose, used_at);
+    CREATE INDEX IF NOT EXISTS idx_verification_tokens_hash ON verification_tokens(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_seller_profiles_status ON seller_profiles(application_status, verified_badge);
+    CREATE INDEX IF NOT EXISTS idx_seller_documents_profile ON seller_documents(seller_profile_id);
+    CREATE INDEX IF NOT EXISTS idx_products_catalog ON products(published, moderated_reason, category_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_products_seller ON products(seller_id, published);
+    CREATE INDEX IF NOT EXISTS idx_products_category_price ON products(category_id, price);
+    CREATE INDEX IF NOT EXISTS idx_orders_buyer_date ON orders(buyer_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_orders_seller_date ON orders(seller_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_orders_status_date ON orders(order_status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_orders_rider_token ON orders(rider_token_hash);
+    CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_tracking_events_order_date ON order_tracking_events(order_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+    CREATE INDEX IF NOT EXISTS idx_payments_seller_status ON payments(seller_id, status);
+    CREATE INDEX IF NOT EXISTS idx_payments_buyer_status ON payments(buyer_id, status);
+    CREATE INDEX IF NOT EXISTS idx_payments_paystack_ref ON payments(paystack_reference);
+    CREATE INDEX IF NOT EXISTS idx_payment_history_payment ON payment_history(payment_id);
+    CREATE INDEX IF NOT EXISTS idx_reviews_product_visible ON reviews(product_id, is_public_hidden, created_at);
+    CREATE INDEX IF NOT EXISTS idx_reviews_buyer ON reviews(buyer_id);
+    CREATE INDEX IF NOT EXISTS idx_promo_codes_seller_active ON promo_codes(seller_id, manually_ended, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_promo_codes_auto ON promo_codes(is_automatic, manually_ended);
+    CREATE INDEX IF NOT EXISTS idx_promo_code_products_product ON promo_code_products(product_id);
+    CREATE INDEX IF NOT EXISTS idx_promo_redemptions_promo_order ON promo_redemptions(promo_code_id, order_id);
+    CREATE INDEX IF NOT EXISTS idx_promo_redemptions_buyer ON promo_redemptions(buyer_id);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_read_date ON notifications(user_id, is_read, created_at);
+    CREATE INDEX IF NOT EXISTS idx_seller_messages_thread ON seller_messages(seller_id, buyer_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_seller_messages_order ON seller_messages(order_id);
+    CREATE INDEX IF NOT EXISTS idx_refund_requests_stage_date ON refund_requests(stage, created_at);
+    CREATE INDEX IF NOT EXISTS idx_refund_requests_order ON refund_requests(order_id);
+    CREATE INDEX IF NOT EXISTS idx_refund_requests_buyer ON refund_requests(buyer_id);
+    CREATE INDEX IF NOT EXISTS idx_refund_requests_seller ON refund_requests(seller_id);
+    CREATE INDEX IF NOT EXISTS idx_refund_requests_paystack_id ON refund_requests(paystack_refund_id);
+    CREATE INDEX IF NOT EXISTS idx_refund_events_request ON refund_events(refund_request_id);
+    CREATE INDEX IF NOT EXISTS idx_wishlist_buyer ON wishlist_items(buyer_id);
+    CREATE INDEX IF NOT EXISTS idx_wishlist_product ON wishlist_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_complaints_status_date ON complaints(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_complaints_reporter ON complaints(reporter_id);
+    CREATE INDEX IF NOT EXISTS idx_complaints_target_seller ON complaints(target_seller_id);
+    CREATE INDEX IF NOT EXISTS idx_email_logs_date ON email_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_date ON activity_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_oversight_actor_date ON admin_oversight_logs(actor_user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_oversight_category_date ON admin_oversight_logs(category, created_at);
+    CREATE INDEX IF NOT EXISTS idx_background_jobs_due ON background_jobs(status, run_at);
+    CREATE INDEX IF NOT EXISTS idx_background_jobs_dedup ON background_jobs(dedup_key);
+    CREATE INDEX IF NOT EXISTS idx_contact_submissions_status ON contact_submissions(status, id);
+    CREATE INDEX IF NOT EXISTS idx_faq_entries_public ON faq_entries(is_published, category, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_platform_campaigns_active ON platform_campaigns(is_active, audience);
+  `);
+}
+
+export function getDbTotalChanges(): number {
+  try {
+    const row = db.prepare(`SELECT total_changes() AS cnt`).get() as { cnt: number } | undefined;
+    return Number(row?.cnt || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function getDbIndexCount(): number {
+  try {
+    const row = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'`)
+      .get() as { cnt: number } | undefined;
+    return Number(row?.cnt || 0);
+  } catch {
+    return 0;
+  }
 }
 
 export function createNotification(params: {
@@ -894,5 +1067,54 @@ export function recordActivityLog(params: {
     );
   } catch {
     // Do not fail business operation if activity log write fails
+  }
+}
+
+export function recordAdminOversightLog(params: {
+  actorUserId: number;
+  actorName?: string | null;
+  actorEmail?: string | null;
+  actorIsMainAdmin?: boolean;
+  category:
+    | 'login'
+    | 'sellers'
+    | 'documents'
+    | 'users'
+    | 'products'
+    | 'categories'
+    | 'promotions'
+    | 'refunds'
+    | 'complaints'
+    | 'content'
+    | 'settings'
+    | 'admins';
+  actionType: string;
+  targetType?: string | null;
+  targetId?: string | number | null;
+  summary: string;
+  details?: string | null;
+  ipAddress?: string | null;
+}) {
+  try {
+    db.prepare(`
+      INSERT INTO admin_oversight_logs (
+        actor_user_id, actor_name, actor_email, actor_is_main_admin,
+        category, action_type, target_type, target_id, summary, details, ip_address
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      params.actorUserId,
+      (params.actorName || '').slice(0, 120),
+      (params.actorEmail || '').slice(0, 180),
+      params.actorIsMainAdmin ? 1 : 0,
+      params.category.slice(0, 40),
+      params.actionType.slice(0, 80),
+      (params.targetType || '').slice(0, 60),
+      params.targetId !== undefined && params.targetId !== null ? String(params.targetId).slice(0, 60) : '',
+      params.summary.slice(0, 300),
+      (params.details || '').slice(0, 1000),
+      (params.ipAddress || '').slice(0, 80)
+    );
+  } catch {
+    // Never interrupt admin requests or reveal internal oversight logging on failure
   }
 }

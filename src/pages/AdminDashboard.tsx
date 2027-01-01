@@ -4,6 +4,7 @@ import {
   AlertCircle,
   BarChart3,
   CheckCircle2,
+  Eye,
   FileText,
   KeyRound,
   Lock,
@@ -34,6 +35,11 @@ import type {
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { AdminContentManager } from '../components/AdminContentManager';
+import {
+  AdminPlatformCampaignsPanel,
+  type PlatformCampaignItem,
+} from '../components/AdminPlatformCampaignsPanel';
+import { AdminOversightPanel } from '../components/AdminOversightPanel';
 import { getFirstName, useLoginGreeting } from '../utils/greeting';
 
 type AdminTab =
@@ -45,7 +51,8 @@ type AdminTab =
   | 'orders'
   | 'refunds'
   | 'complaints'
-  | 'content';
+  | 'content'
+  | 'oversight';
 
 type SellerFilter = 'all' | 'needs_review' | 'approved' | 'other';
 
@@ -63,6 +70,7 @@ const VALID_TABS: AdminTab[] = [
   'refunds',
   'complaints',
   'content',
+  'oversight',
 ];
 
 function getStatusBadgeClasses(status: string): string {
@@ -96,6 +104,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   const [productsList, setProductsList] = useState<any[]>([]);
   const [categoriesList, setCategoriesList] = useState<any[]>([]);
   const [promotionsList, setPromotionsList] = useState<any[]>([]);
+  const [platformCampaigns, setPlatformCampaigns] = useState<PlatformCampaignItem[]>([]);
   const [ordersList, setOrdersList] = useState<any[]>([]);
   const [complaintsList, setComplaintsList] = useState<any[]>([]);
   const [refundsList, setRefundsList] = useState<RefundRequest[]>([]);
@@ -184,9 +193,13 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
   useEffect(() => {
     const q = initialQuery?.get('tab') as AdminTab | null;
     if (q && VALID_TABS.includes(q)) {
-      setTab(q);
+      if (q === 'oversight' && !user?.isMainAdmin) {
+        setTab('overview');
+      } else {
+        setTab(q);
+      }
     }
-  }, [initialQuery?.toString()]);
+  }, [initialQuery?.toString(), user?.isMainAdmin]);
 
   const showSuccess = (msg: string) => {
     setErrorBanner('');
@@ -210,6 +223,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
           products: any[];
           categories: any[];
           promotions: any[];
+          platformCampaigns?: PlatformCampaignItem[];
           orders: any[];
           complaints: any[];
           refunds?: RefundRequest[];
@@ -262,6 +276,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       setProductsList(boot.products || []);
       setCategoriesList(boot.categories || []);
       setPromotionsList(boot.promotions || []);
+      setPlatformCampaigns(boot.platformCampaigns || []);
       setOrdersList(boot.orders || []);
       setComplaintsList(boot.complaints || []);
       setRefundsList(boot.refunds || []);
@@ -637,6 +652,15 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
       badge: newContactsCount,
       icon: <FileText className="w-4 h-4" />,
     },
+    ...(user.isMainAdmin
+      ? [
+          {
+            id: 'oversight' as AdminTab,
+            label: 'Admin Activity',
+            icon: <Eye className="w-4 h-4" />,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -2569,12 +2593,22 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
         </div>
       )}
 
-      {/* HOMEPAGE PROMOTIONS */}
+      {/* HOMEPAGE PROMOTIONS & PLATFORM DISCOUNTS */}
       {tab === 'promotions' && (
-        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
-          <h2 className="font-display text-base font-bold text-[#0B1F3A]">
-            Seller Homepage Promotions Review ({promotionsList.length})
-          </h2>
+        <div className="space-y-6">
+          <AdminPlatformCampaignsPanel
+            campaigns={platformCampaigns}
+            onChanged={(nextCampaigns, msg) => {
+              setPlatformCampaigns(nextCampaigns);
+              showSuccess(msg);
+            }}
+            onError={showError}
+          />
+
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+            <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+              Seller Homepage Promotions Review ({promotionsList.length})
+            </h2>
           {promotionsList.length === 0 ? (
             <p className="text-sm text-slate-500">No seller promotions submitted.</p>
           ) : (
@@ -2633,6 +2667,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
               ))}
             </div>
           )}
+          </div>
         </div>
       )}
 
@@ -3028,6 +3063,9 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
           onError={showError}
         />
       )}
+
+      {/* PRIVATE OWNER-ONLY ADMIN ACTIVITY LOG */}
+      {tab === 'oversight' && user.isMainAdmin && <AdminOversightPanel />}
     </div>
   );
 }

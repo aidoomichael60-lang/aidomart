@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Bell, CheckCheck, Menu, ShoppingBag, Trash2, Volume2, VolumeX, X, LogOut, User } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useCart } from '../context/CartContext';
@@ -41,6 +41,18 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen && !notifOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+        setNotifOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen, notifOpen]);
 
   const navigateSearchResults = (q: string) => {
     setMobileMenuOpen(false);
@@ -107,7 +119,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
   return (
     <header className="sticky top-0 z-40 w-full max-w-full overflow-x-clip bg-[#0B1F3A] text-white border-b border-white/10">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-8 min-w-0">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex items-center justify-between gap-2 sm:gap-8 min-w-0">
         {/* Zone 1: Brand Logo */}
         <button
           type="button"
@@ -406,7 +418,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
       {/* Mobile Navigation Drawer */}
       {mobileMenuOpen && (
-        <div className="md:hidden bg-[#122E53] border-t border-white/10 px-4 py-4 space-y-2">
+        <div className="md:hidden bg-[#122E53] border-t border-white/10 px-4 py-4 space-y-2 max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain">
           <div className="pb-2">
             <InstantSearchBar
               variant="mobile-nav"
@@ -453,7 +465,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                 <button
                   type="button"
                   onClick={() => handleLinkClick(dashboardPath)}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#F97316] text-white text-sm font-semibold text-center inline-flex items-center justify-center gap-2"
+                  className="w-full min-w-0 overflow-hidden py-2.5 px-4 rounded-lg bg-[#F97316] text-white text-sm font-semibold text-center inline-flex items-center justify-center gap-2"
                 >
                   {profileAvatarUrl && !avatarFailed ? (
                     <img
@@ -465,7 +477,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
                   ) : (
                     <User className="w-4 h-4 shrink-0" />
                   )}
-                  <span>Open Dashboard ({getAccountDisplayName(user)})</span>
+                  <span className="truncate min-w-0">Open Dashboard ({getAccountDisplayName(user)})</span>
                 </button>
                 <button
                   type="button"

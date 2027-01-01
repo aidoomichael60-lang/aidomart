@@ -27,6 +27,18 @@ const paymentLimiter = createRateLimiter({
   prefix: 'payments',
 });
 
+const PAYMENT_INIT_REUSE_WINDOW_MS = 15 * 60 * 1000;
+const inFlightPaymentInits = new Map<
+  number,
+  Promise<{
+    authorizationUrl: string;
+    accessCode: string;
+    reference: string;
+    charges: ReturnType<typeof calculateCheckoutCharges>;
+    reused?: boolean;
+  }>
+>();
+
 interface ConfirmPaystackResult {
   alreadyVerified: boolean;
   orderId: number;
@@ -379,7 +391,9 @@ paymentsRouter.post(
     const order = db
       .prepare(
         `SELECT o.*, sp.business_name, sp.paystack_subaccount_code, sp.agreement_accepted,
-                p.id AS payment_id, p.amount_due, p.status AS payment_status, p.gateway_verified
+                p.id AS payment_id, p.amount_due, p.status AS payment_status, p.gateway_verified,
+                p.paystack_reference, p.paystack_access_code, p.paystack_authorization_url,
+                p.updated_at AS payment_updated_at
          FROM orders o
          JOIN seller_profiles sp ON sp.user_id = o.seller_id
          JOIN payments p ON p.order_id = o.id
@@ -413,81 +427,122 @@ paymentsRouter.post(
     }
 
     const charges = calculateCheckoutCharges(baseAmount);
-    const reference = `AM-ONL-${order.order_reference}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const forceNew = req.body?.forceNew === true;
+
+    // Reuse an already-initialized session for double-taps / rapid retries within 15 minutes
+    if (
+      !forceNew &&
+      typeof order.paystack_authorization_url === 'string' &&
+      order.paystack_authorization_url.startsWith('https://') &&
+      typeof order.paystack_reference === 'string' &&
+      order.paystack_reference.length > 0 &&
+      Math.abs(Number(order.amount_due) - charges.totalPayableWithFee) < 0.01 &&
+      order.payment_updated_at
+    ) {
+      const updatedMs = Date.parse(String(order.payment_updated_at).replace(' ', 'T') + 'Z');
+      if (Number.isFinite(updatedMs) && Date.now() - updatedMs < PAYMENT_INIT_REUSE_WINDOW_MS) {
+        return res.json({
+          authorizationUrl: order.paystack_authorization_url,
+          accessCode: order.paystack_access_code || '',
+          reference: order.paystack_reference,
+          charges,
+          reused: true,
+        });
+      }
+    }
+
     const baseUrl = getAppBaseUrl(req);
-    const callbackUrl = `${baseUrl}/buyer-dashboard/orders/${order.id}?payRef=${encodeURIComponent(reference)}`;
 
     try {
-      const init = await initializeTransaction({
-        email: buyer.email,
-        amountGhs: charges.totalPayableWithFee,
-        reference,
-        callbackUrl,
-        subaccountCode: order.paystack_subaccount_code,
-        transactionChargeGhs: charges.platformRetentionAmount,
-        metadata: {
-          orderId: order.id,
-          orderReference: order.order_reference,
-          buyerId: buyer.id,
-          sellerId: order.seller_id,
-          itemsSubtotalAmount: charges.baseAmount,
-          processingFeePercent: charges.processingFeePercent,
-          processingFeeAmount: charges.processingFeeAmount,
-          platformFeePercent: PLATFORM_FEE_PERCENT,
-          platformFeeAmount: charges.platformFeeAmount,
-          sellerPayoutAmount: charges.sellerPayoutAmount,
-        },
-      });
+      let initPromise = inFlightPaymentInits.get(order.id);
+      if (!initPromise) {
+        const reference = `AM-ONL-${order.order_reference}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        const callbackUrl = `${baseUrl}/buyer-dashboard/orders/${order.id}?payRef=${encodeURIComponent(reference)}`;
 
-      db.transaction(() => {
-        db.prepare(
-          `UPDATE orders SET processing_fee_amount = ?, updated_at = datetime('now') WHERE id = ?`
-        ).run(charges.processingFeeAmount, order.id);
+        initPromise = (async () => {
+          const init = await initializeTransaction({
+            email: buyer.email,
+            amountGhs: charges.totalPayableWithFee,
+            reference,
+            callbackUrl,
+            subaccountCode: order.paystack_subaccount_code,
+            transactionChargeGhs: charges.platformRetentionAmount,
+            metadata: {
+              orderId: order.id,
+              orderReference: order.order_reference,
+              buyerId: buyer.id,
+              sellerId: order.seller_id,
+              itemsSubtotalAmount: charges.baseAmount,
+              processingFeePercent: charges.processingFeePercent,
+              processingFeeAmount: charges.processingFeeAmount,
+              platformFeePercent: PLATFORM_FEE_PERCENT,
+              platformFeeAmount: charges.platformFeeAmount,
+              sellerPayoutAmount: charges.sellerPayoutAmount,
+            },
+          });
 
-        db.prepare(
-          `UPDATE payments
-           SET payment_gateway = 'paystack',
-               amount_due = ?,
-               processing_fee_amount = ?,
-               paystack_reference = ?,
-               paystack_access_code = ?,
-               paystack_authorization_url = ?,
-               paystack_subaccount_code = ?,
-               platform_fee_percent = ?,
-               platform_fee_amount = ?,
-               seller_payout_amount = ?,
-               updated_at = datetime('now')
-           WHERE id = ?`
-        ).run(
-          charges.totalPayableWithFee,
-          charges.processingFeeAmount,
-          init.reference,
-          init.accessCode,
-          init.authorizationUrl,
-          order.paystack_subaccount_code,
-          charges.platformFeePercent,
-          charges.platformFeeAmount,
-          charges.sellerPayoutAmount,
-          order.payment_id
-        );
+          db.transaction(() => {
+            db.prepare(
+              `UPDATE orders SET processing_fee_amount = ?, updated_at = datetime('now') WHERE id = ?`
+            ).run(charges.processingFeeAmount, order.id);
 
-        db.prepare(
-          `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
-           VALUES (?, 'Online Checkout Initialized', ?, ?, ?)`
-        ).run(
-          order.payment_id,
-          order.payment_status,
-          buyer.id,
-          `Initialized online checkout (${init.reference}) for GHS ${charges.baseAmount.toFixed(2)}.`
-        );
-      })();
+            db.prepare(
+              `UPDATE payments
+               SET payment_gateway = 'paystack',
+                   amount_due = ?,
+                   processing_fee_amount = ?,
+                   paystack_reference = ?,
+                   paystack_access_code = ?,
+                   paystack_authorization_url = ?,
+                   paystack_subaccount_code = ?,
+                   platform_fee_percent = ?,
+                   platform_fee_amount = ?,
+                   seller_payout_amount = ?,
+                   updated_at = datetime('now')
+               WHERE id = ?`
+            ).run(
+              charges.totalPayableWithFee,
+              charges.processingFeeAmount,
+              init.reference,
+              init.accessCode,
+              init.authorizationUrl,
+              order.paystack_subaccount_code,
+              charges.platformFeePercent,
+              charges.platformFeeAmount,
+              charges.sellerPayoutAmount,
+              order.payment_id
+            );
 
-      return res.json({
-        authorizationUrl: init.authorizationUrl,
-        accessCode: init.accessCode,
-        reference: init.reference,
-        charges,
-      });
+            db.prepare(
+              `INSERT INTO payment_history (payment_id, action, status, actor_user_id, notes)
+               VALUES (?, 'Online Checkout Initialized', ?, ?, ?)`
+            ).run(
+              order.payment_id,
+              order.payment_status,
+              buyer.id,
+              `Initialized online checkout (${init.reference}) for GHS ${charges.baseAmount.toFixed(2)}.`
+            );
+          })();
+
+          return {
+            authorizationUrl: init.authorizationUrl,
+            accessCode: init.accessCode,
+            reference: init.reference,
+            charges,
+          };
+        })();
+
+        inFlightPaymentInits.set(order.id, initPromise);
+      }
+
+      try {
+        const result = await initPromise;
+        return res.json(result);
+      } finally {
+        if (inFlightPaymentInits.get(order.id) === initPromise) {
+          inFlightPaymentInits.delete(order.id);
+        }
+      }
     } catch (err: any) {
       const msg = String(err?.message || 'Unable to initialize online checkout right now.');
       if (/subaccount/i.test(msg) && /(not found|invalid|does not exist)/i.test(msg)) {
@@ -645,20 +700,31 @@ paymentsRouter.post('/paystack/webhook', async (req: Request, res: Response) => 
         await sendPaystackVerificationEmails(result, getAppBaseUrl(req));
       }
     } else if (eventName === 'refund.processed' || eventName === 'refund.failed') {
-      const txRef = String(data.transaction_reference || data.transaction?.reference || '').trim();
-      const refundId = data.id ? String(data.id) : null;
+      const txRefRaw = String(data.transaction_reference || data.transaction?.reference || '').trim();
+      const refundIdRaw = data.id ? String(data.id).trim() : '';
+      const txRef = txRefRaw || null;
+      const refundId = refundIdRaw || null;
       if (txRef || refundId) {
+        const matchConditions: string[] = [];
+        const matchParams: Array<string> = [];
+        if (refundId) {
+          matchConditions.push(`(rr.paystack_refund_id = ? AND rr.paystack_refund_id != '')`);
+          matchParams.push(refundId);
+        }
+        if (txRef) {
+          matchConditions.push(`(p.paystack_reference = ? AND p.paystack_reference != '')`);
+          matchParams.push(txRef);
+        }
         const refundReq = db
           .prepare(
             `SELECT rr.*, p.id AS pay_id, u_b.email AS buyer_email, u_b.full_name AS buyer_name
              FROM refund_requests rr
              JOIN payments p ON p.id = rr.payment_id
              JOIN users u_b ON u_b.id = rr.buyer_id
-             WHERE (rr.paystack_refund_id = ? AND ? IS NOT NULL)
-                OR p.paystack_reference = ?
+             WHERE ${matchConditions.join(' OR ')}
              LIMIT 1`
           )
-          .get(refundId, refundId, txRef) as Record<string, any> | undefined;
+          .get(...matchParams) as Record<string, any> | undefined;
 
         if (refundReq) {
           if (eventName === 'refund.processed') {

@@ -8,6 +8,9 @@ import { Navbar } from './components/Navbar';
 import { CartDrawer } from './components/CartDrawer';
 import { Footer } from './components/Footer';
 import { NotificationPopups } from './components/NotificationPopups';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { CookieBanner } from './components/CookieBanner';
+import { WifiOff } from 'lucide-react';
 import { HomePage } from './pages/HomePage';
 import { ShopPage } from './pages/ShopPage';
 import { CategoriesPage } from './pages/CategoriesPage';
@@ -111,6 +114,20 @@ const ROUTE_META: Record<string, { title: string; description: string }> = {
 function AppShell() {
   const { settings } = useAuth();
   const [locationUrl, setLocationUrl] = useState(() => window.location.pathname + window.location.search);
+  const [isOffline, setIsOffline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false
+  );
+
+  useEffect(() => {
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => setIsOffline(false);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
@@ -273,10 +290,25 @@ function AppShell() {
   return (
     <div className="min-h-screen w-full min-w-0 flex flex-col bg-slate-50 text-slate-900 overflow-x-clip">
       <Navbar currentPath={pathname} onNavigate={navigate} />
+      {isOffline && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-amber-600 text-white text-xs sm:text-sm font-medium px-4 py-2 flex items-center justify-center gap-2 text-center"
+        >
+          <WifiOff className="w-4 h-4 shrink-0" />
+          <span>You are offline. Saved cart items stay safe — reconnect to complete orders.</span>
+        </div>
+      )}
       <NotificationPopups onNavigate={navigate} />
       <CartDrawer onNavigate={navigate} />
-      <main className="flex-1 w-full min-w-0 overflow-x-clip">{renderRoute()}</main>
+      <main className="flex-1 w-full min-w-0 overflow-x-clip">
+        <ErrorBoundary resetKey={pathname} onGoHome={() => navigate('/')}>
+          {renderRoute()}
+        </ErrorBoundary>
+      </main>
       <Footer onNavigate={navigate} />
+      <CookieBanner onNavigate={navigate} />
     </div>
   );
 }

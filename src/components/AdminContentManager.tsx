@@ -637,16 +637,28 @@ export function AdminContentManager({
                         {new Date(rev.createdAt).toLocaleDateString()}
                       </p>
                     </div>
-                    <span
-                      className={`px-2.5 py-1 rounded font-semibold ${
-                        rev.isPublicHidden
-                          ? 'bg-red-50 text-red-700 border border-red-200'
-                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                      }`}
-                    >
-                      {rev.isPublicHidden ? 'Hidden from Public' : 'Visible Publicly'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(rev.openReportCount || 0) > 0 && (
+                        <span className="px-2.5 py-1 rounded font-bold bg-red-600 text-white">
+                          {rev.openReportCount} Report{rev.openReportCount === 1 ? '' : 's'}
+                        </span>
+                      )}
+                      <span
+                        className={`px-2.5 py-1 rounded font-semibold ${
+                          rev.isPublicHidden
+                            ? 'bg-red-50 text-red-700 border border-red-200'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        }`}
+                      >
+                        {rev.isPublicHidden ? 'Hidden from Public' : 'Visible Publicly'}
+                      </span>
+                    </div>
                   </div>
+                  {(rev.openReportCount || 0) > 0 && rev.reportReasons && (
+                    <p className="text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 font-medium">
+                      Reported for: {rev.reportReasons}
+                    </p>
+                  )}
                   <p className="text-slate-800 bg-slate-50 p-3 rounded-lg border border-slate-200">
                     {rev.comment}
                   </p>

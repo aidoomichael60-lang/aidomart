@@ -2,7 +2,13 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#0B1F3A" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AIDOOMART" />
     <title>AIDOOMART — Multi-Vendor Online Marketplace</title>
     <meta name="description" content="AIDOOMART connects buyers with verified independent sellers across clothing, electronics, watches, shoes, sneakers, and accessories." />
     <meta property="og:title" content="AIDOOMART — Multi-Vendor Online Marketplace" />
@@ -10,14 +16,31 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="/static/image/branding/favicon.png" />
+    <link rel="apple-touch-icon" href="/static/image/branding/favicon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-    <!-- Google tag (gtag.js) -->
+    <!-- Google tag (gtag.js) with Consent Mode v2 -->
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-SDH8TNSES3"></script>
     <script>
       window.dataLayer = window.dataLayer || [];
       function gtag(){dataLayer.push(arguments);}
+      (function () {
+        var analyticsConsent = 'denied';
+        try {
+          if (window.localStorage.getItem('aidomart_cookie_consent') === 'accepted') {
+            analyticsConsent = 'granted';
+          }
+        } catch (e) {}
+        gtag('consent', 'default', {
+          analytics_storage: analyticsConsent,
+          ad_storage: 'denied',
+          ad_user_data: 'denied',
+          ad_personalization: 'denied',
+          wait_for_update: 500
+        });
+      })();
       gtag('js', new Date());
       gtag('config', 'G-SDH8TNSES3', { send_page_view: false });
     </script>

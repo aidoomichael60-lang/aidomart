@@ -11,6 +11,7 @@ import { apiRequest } from '../lib/api';
 import type { PublicFeedbackReview } from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
+import { ReportReviewButton } from '../components/ReportReviewButton';
 
 interface CustomerFeedbackPageProps {
   onNavigate: (path: string) => void;
@@ -229,13 +230,16 @@ export function CustomerFeedbackPage({ onNavigate }: CustomerFeedbackPageProps) 
                       </div>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => onNavigate(`/product/${rev.productId}`)}
-                      className="text-xs font-semibold text-[#F97316] hover:underline shrink-0"
-                    >
-                      View Item
-                    </button>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <ReportReviewButton reviewId={rev.id} />
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(`/product/${rev.productId}`)}
+                        className="text-xs font-semibold text-[#F97316] hover:underline shrink-0"
+                      >
+                        View Item
+                      </button>
+                    </div>
                   </div>
                 </article>
               ))}

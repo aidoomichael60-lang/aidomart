@@ -1,13 +1,17 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { db, createNotification, recordActivityLog } from '../db.ts';
+import { db, recordActivityLog } from '../db.ts';
 import { parsePositiveIntId, sanitizeText } from '../security.ts';
 import { requireAuth } from '../middleware.ts';
 import { computePromotionStatus } from '../promoEngine.ts';
+import { enqueueJob } from '../jobs.ts';
+import { invalidateMarketplaceCache } from '../cache.ts';
 
 function notifyWishlistedBuyersForActivePromo(params: {
   sellerId: number;
-  code: string;
+  title: string;
+  isAutomatic: boolean;
   discountPercent: number;
   appliesTo: string;
   selectedProductIds?: number[];
@@ -21,39 +25,18 @@ function notifyWishlistedBuyersForActivePromo(params: {
   });
   if (status !== 'Active') return;
 
-  const rows = db
-    .prepare(
-      `SELECT wi.buyer_id, wi.product_id, p.title
-       FROM wishlist_items wi
-       JOIN products p ON p.id = wi.product_id
-       WHERE p.seller_id = ? AND p.published = 1 AND p.moderated_reason IS NULL`
-    )
-    .all(params.sellerId) as Array<{ buyer_id: number; product_id: number; title: string }>;
-
-  const targetSet =
-    params.appliesTo === 'selected' && Array.isArray(params.selectedProductIds)
-      ? new Set(params.selectedProductIds)
-      : null;
-
-  const byBuyer = new Map<number, Array<{ productId: number; title: string }>>();
-  for (const r of rows) {
-    if (targetSet && !targetSet.has(Number(r.product_id))) continue;
-    const list = byBuyer.get(r.buyer_id) || [];
-    list.push({ productId: Number(r.product_id), title: String(r.title) });
-    byBuyer.set(r.buyer_id, list);
-  }
-
-  for (const [buyerId, items] of byBuyer.entries()) {
-    const first = items[0];
-    const extraCount = items.length > 1 ? ` and ${items.length - 1} other saved item${items.length > 2 ? 's' : ''}` : '';
-    createNotification({
-      userId: buyerId,
-      title: `Promo Alert: ${params.discountPercent}% OFF (${params.code})`,
-      message: `Your saved item "${first.title}"${extraCount} is now ${params.discountPercent}% off with code ${params.code}!`,
-      link: `/product/${first.productId}`,
-      type: 'promo_alert',
-    });
-  }
+  enqueueJob({
+    type: 'promo_wishlist_notify',
+    payload: {
+      sellerId: params.sellerId,
+      title: params.title,
+      isAutomatic: params.isAutomatic,
+      discountPercent: params.discountPercent,
+      appliesTo: params.appliesTo === 'selected' ? 'selected' : 'all',
+      selectedProductIds: params.selectedProductIds,
+    },
+    dedupKey: `promo_wishlist_${params.sellerId}_${params.title}_${params.discountPercent}`,
+  });
 }
 
 export const promosRouter = Router();
@@ -75,11 +58,25 @@ function requireApprovedActiveSeller(user: NonNullable<Request['authUser']>): st
 
 const ALLOWED_CAMPAIGN_TYPES = new Set([
   'General Promotion',
-  'Special Occasion',
-  'Anniversary',
-  'Seasonal Sale',
-  'Celebration',
+  'General Site Sale',
+  'Newcomer Welcome',
   'First-Time Customers',
+  'Christmas / New Year',
+  'New Year',
+  "Valentine's Day",
+  'Easter',
+  'Independence Day',
+  'Eid / Ramadan',
+  'Black Friday',
+  'Flash Sale',
+  "Mother's / Father's Day",
+  'Back to School',
+  'Anniversary Sale',
+  'Anniversary',
+  'Holiday / Seasonal',
+  'Seasonal Sale',
+  'Special Occasion',
+  'Celebration',
 ]);
 
 function normalizeCampaignType(raw: unknown, firstTimeOnly: boolean): string {
@@ -148,6 +145,10 @@ function formatPromoRow(r: Record<string, any>) {
     discountPercent: Number(r.discount_percent),
     appliesTo,
     firstTimeOnly: Boolean(r.first_time_only),
+    newAccountDays: Math.max(0, Number(r.new_account_days ?? 30)),
+    minOrderAmount: Math.max(0, Number(r.min_order_amount || 0)),
+    maxDiscountAmount: Math.max(0, Number(r.max_discount_amount || 0)),
+    isAutomatic: Boolean(r.is_automatic),
     startsAt: r.starts_at,
     expiresAt: r.expires_at,
     manuallyEnded: Boolean(r.manually_ended),
@@ -228,10 +229,30 @@ promosRouter.post('/', (req: Request, res: Response) => {
   }
 
   const title = sanitizeText(req.body?.title, 120);
-  const code = sanitizeText(req.body?.code, 32).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  const isAutomatic = Boolean(req.body?.isAutomatic);
+  const suppliedCode = sanitizeText(req.body?.code, 32).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  let code = suppliedCode;
+  if (isAutomatic) {
+    code = `AUTO-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    while (db.prepare(`SELECT id FROM promo_codes WHERE UPPER(code) = ?`).get(code)) {
+      code = `AUTO-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    }
+  }
   const discountPercent = Number(req.body?.discountPercent);
   const appliesTo: 'all' | 'selected' = req.body?.appliesTo === 'selected' ? 'selected' : 'all';
-  const firstTimeOnly = Boolean(req.body?.firstTimeOnly || req.body?.campaignType === 'First-Time Customers');
+  const firstTimeOnly = Boolean(
+    req.body?.firstTimeOnly ||
+      req.body?.campaignType === 'First-Time Customers' ||
+      req.body?.campaignType === 'Newcomer Welcome'
+  );
+  const newAccountDaysRaw = Number(req.body?.newAccountDays ?? 30);
+  const newAccountDays = firstTimeOnly
+    ? Number.isFinite(newAccountDaysRaw)
+      ? Math.max(0, Math.min(365, Math.floor(newAccountDaysRaw)))
+      : 30
+    : 30;
+  const minOrderAmountRaw = Number(req.body?.minOrderAmount ?? 0);
+  const maxDiscountAmountRaw = Number(req.body?.maxDiscountAmount ?? 0);
   const campaignType = normalizeCampaignType(req.body?.campaignType, firstTimeOnly);
   const startsAtRaw = sanitizeText(req.body?.startsAt, 40);
   const expiresAtRaw = sanitizeText(req.body?.expiresAt, 40);
@@ -239,12 +260,20 @@ promosRouter.post('/', (req: Request, res: Response) => {
   if (!title || title.length < 2) {
     return res.status(400).json({ error: 'Please enter a promotion name or campaign title.' });
   }
-  if (!code || code.length < 3) {
+  if (!isAutomatic && (!code || code.length < 3)) {
     return res.status(400).json({ error: 'Promo code must be at least 3 letters/numbers.' });
   }
   if (!Number.isFinite(discountPercent) || discountPercent <= 0 || discountPercent > 90) {
     return res.status(400).json({ error: 'Discount percentage must be between 1% and 90%.' });
   }
+  if (!Number.isFinite(minOrderAmountRaw) || minOrderAmountRaw < 0 || minOrderAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Minimum order spend must be between GHS 0 and GHS 1,000,000.' });
+  }
+  if (!Number.isFinite(maxDiscountAmountRaw) || maxDiscountAmountRaw < 0 || maxDiscountAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Maximum discount cap must be between GHS 0 and GHS 1,000,000.' });
+  }
+  const minOrderAmount = Number(minOrderAmountRaw.toFixed(2));
+  const maxDiscountAmount = Number(maxDiscountAmountRaw.toFixed(2));
 
   const startsAt = startsAtRaw ? new Date(startsAtRaw) : new Date();
   const expiresAt = new Date(expiresAtRaw);
@@ -262,11 +291,13 @@ promosRouter.post('/', (req: Request, res: Response) => {
     return res.status(400).json({ error: err.message });
   }
 
-  const existingCode = db
-    .prepare(`SELECT id FROM promo_codes WHERE UPPER(code) = ?`)
-    .get(code);
-  if (existingCode) {
-    return res.status(409).json({ error: `Promo code "${code}" is already in use. Choose another unique code.` });
+  if (!isAutomatic) {
+    const existingCode = db
+      .prepare(`SELECT id FROM promo_codes WHERE UPPER(code) = ?`)
+      .get(code);
+    if (existingCode) {
+      return res.status(409).json({ error: `Promo code "${code}" is already in use. Choose another unique code.` });
+    }
   }
 
   let newPromoId = 0;
@@ -274,9 +305,10 @@ promosRouter.post('/', (req: Request, res: Response) => {
     const resIns = db
       .prepare(
         `INSERT INTO promo_codes (
-          code, title, campaign_type, discount_percent, applies_to, first_time_only,
-          starts_at, expires_at, seller_id, created_by_user_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          code, title, campaign_type, discount_percent, applies_to,
+          first_time_only, new_account_days, min_order_amount, max_discount_amount,
+          is_automatic, starts_at, expires_at, seller_id, created_by_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         code,
@@ -285,6 +317,10 @@ promosRouter.post('/', (req: Request, res: Response) => {
         Number(discountPercent.toFixed(2)),
         appliesTo,
         firstTimeOnly ? 1 : 0,
+        newAccountDays,
+        minOrderAmount,
+        maxDiscountAmount,
+        isAutomatic ? 1 : 0,
         startsAt.toISOString(),
         expiresAt.toISOString(),
         user.id,
@@ -304,8 +340,13 @@ promosRouter.post('/', (req: Request, res: Response) => {
 
     db.prepare(
       `INSERT INTO promo_audit_logs (promo_code_id, actor_user_id, action, old_expires_at, new_expires_at)
-       VALUES (?, ?, 'Created Promotion', NULL, ?)`
-    ).run(newPromoId, user.id, expiresAt.toISOString());
+       VALUES (?, ?, ?, NULL, ?)`
+    ).run(
+      newPromoId,
+      user.id,
+      isAutomatic ? 'Created General Sale (No Code)' : 'Created Private Promo Code',
+      expiresAt.toISOString()
+    );
   })();
 
   recordActivityLog({
@@ -313,13 +354,16 @@ promosRouter.post('/', (req: Request, res: Response) => {
     actorEmail: user.email,
     actorRole: user.role,
     eventType: 'seller_promo_created',
-    summary: `Created promotion "${title}" (${code}, ${discountPercent}% off)`,
+    summary: isAutomatic
+      ? `Created general sale "${title}" (${discountPercent}% off, no code)`
+      : `Created private promo "${title}" (${code}, ${discountPercent}% off)`,
     details: `${appliesTo === 'all' ? 'All products' : `${selectedProductIds.length} selected product(s)`}${firstTimeOnly ? ' · First-time customers' : ''}`,
   });
 
   notifyWishlistedBuyersForActivePromo({
     sellerId: user.id,
-    code,
+    title,
+    isAutomatic,
     discountPercent: Number(discountPercent.toFixed(2)),
     appliesTo,
     selectedProductIds,
@@ -327,9 +371,12 @@ promosRouter.post('/', (req: Request, res: Response) => {
     expiresAt: expiresAt.toISOString(),
   });
 
+  invalidateMarketplaceCache();
   return res.status(201).json({
     id: newPromoId,
-    message: `Promotion "${title}" (${code} — ${discountPercent}% off) created.`,
+    message: isAutomatic
+      ? `General Sale "${title}" (${discountPercent}% off — no code needed) is now live!`
+      : `Private promo code "${title}" (${code} — ${discountPercent}% off) created. Share it privately with customers.`,
   });
 });
 
@@ -366,6 +413,14 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
     req.body?.firstTimeOnly !== undefined
       ? Boolean(req.body.firstTimeOnly)
       : Boolean(promo.first_time_only);
+  const newAccountDaysRaw = Number(req.body?.newAccountDays ?? promo.new_account_days ?? 30);
+  const newAccountDays = firstTimeOnly
+    ? Number.isFinite(newAccountDaysRaw)
+      ? Math.max(0, Math.min(365, Math.floor(newAccountDaysRaw)))
+      : 30
+    : 30;
+  const minOrderAmountRaw = Number(req.body?.minOrderAmount ?? promo.min_order_amount ?? 0);
+  const maxDiscountAmountRaw = Number(req.body?.maxDiscountAmount ?? promo.max_discount_amount ?? 0);
   const campaignType = normalizeCampaignType(req.body?.campaignType ?? promo.campaign_type, firstTimeOnly);
 
   const startsAt = req.body?.startsAt ? new Date(sanitizeText(req.body.startsAt, 40)) : new Date(promo.starts_at);
@@ -377,6 +432,14 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
   if (!Number.isFinite(discountPercent) || discountPercent <= 0 || discountPercent > 90) {
     return res.status(400).json({ error: 'Discount percentage must be between 1% and 90%.' });
   }
+  if (!Number.isFinite(minOrderAmountRaw) || minOrderAmountRaw < 0 || minOrderAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Minimum order spend must be between GHS 0 and GHS 1,000,000.' });
+  }
+  if (!Number.isFinite(maxDiscountAmountRaw) || maxDiscountAmountRaw < 0 || maxDiscountAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Maximum discount cap must be between GHS 0 and GHS 1,000,000.' });
+  }
+  const minOrderAmount = Number(minOrderAmountRaw.toFixed(2));
+  const maxDiscountAmount = Number(maxDiscountAmountRaw.toFixed(2));
   if (Number.isNaN(startsAt.getTime()) || Number.isNaN(expiresAt.getTime())) {
     return res.status(400).json({ error: 'Please provide valid start and expiry dates/times.' });
   }
@@ -404,7 +467,8 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
   db.transaction(() => {
     db.prepare(
       `UPDATE promo_codes
-       SET title = ?, campaign_type = ?, discount_percent = ?, applies_to = ?, first_time_only = ?,
+       SET title = ?, campaign_type = ?, discount_percent = ?, applies_to = ?,
+           first_time_only = ?, new_account_days = ?, min_order_amount = ?, max_discount_amount = ?,
            starts_at = ?, expires_at = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(
@@ -413,6 +477,9 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
       Number(discountPercent.toFixed(2)),
       appliesTo,
       firstTimeOnly ? 1 : 0,
+      newAccountDays,
+      minOrderAmount,
+      maxDiscountAmount,
       startsAt.toISOString(),
       expiresAt.toISOString(),
       id
@@ -434,7 +501,13 @@ promosRouter.put('/:id', (req: Request, res: Response) => {
     ).run(id, user.id, promo.expires_at, expiresAt.toISOString());
   })();
 
-  return res.json({ message: `Promotion "${title}" (${promo.code}) updated.` });
+  invalidateMarketplaceCache();
+  const isAuto = Boolean(promo.is_automatic);
+  return res.json({
+    message: isAuto
+      ? `General Sale "${title}" updated.`
+      : `Promotion "${title}" (${promo.code}) updated.`,
+  });
 });
 
 promosRouter.patch('/:id/extend', (req: Request, res: Response) => {
@@ -482,7 +555,10 @@ promosRouter.patch('/:id/extend', (req: Request, res: Response) => {
     ).run(id, user.id, promo.expires_at, newExpires.toISOString());
   })();
 
-  return res.json({ message: `Promo code ${promo.code} extended until ${newExpires.toLocaleString()}.` });
+  invalidateMarketplaceCache();
+  return res.json({
+    message: `${Boolean(promo.is_automatic) ? `General Sale "${promo.title}"` : `Promo code ${promo.code}`} extended until ${newExpires.toLocaleString()}.`,
+  });
 });
 
 promosRouter.patch('/:id/end', (req: Request, res: Response) => {
@@ -511,7 +587,10 @@ promosRouter.patch('/:id/end', (req: Request, res: Response) => {
     ).run(id, user.id, promo.expires_at, new Date().toISOString());
   })();
 
-  return res.json({ message: `Promo code ${promo.code} has been deactivated.` });
+  invalidateMarketplaceCache();
+  return res.json({
+    message: `${Boolean(promo.is_automatic) ? `General Sale "${promo.title}"` : `Promo code ${promo.code}`} has been deactivated.`,
+  });
 });
 
 promosRouter.patch('/:id/reactivate', (req: Request, res: Response) => {
@@ -561,7 +640,8 @@ promosRouter.patch('/:id/reactivate', (req: Request, res: Response) => {
 
   notifyWishlistedBuyersForActivePromo({
     sellerId: ownerId,
-    code: String(promo.code),
+    title: String(promo.title || 'Special Sale'),
+    isAutomatic: Boolean(promo.is_automatic),
     discountPercent: Number(promo.discount_percent),
     appliesTo: promo.applies_to === 'selected' ? 'selected' : 'all',
     selectedProductIds: targetRows,
@@ -569,5 +649,8 @@ promosRouter.patch('/:id/reactivate', (req: Request, res: Response) => {
     expiresAt: String(promo.expires_at),
   });
 
-  return res.json({ message: `Promo code ${promo.code} has been reactivated.` });
+  invalidateMarketplaceCache();
+  return res.json({
+    message: `${Boolean(promo.is_automatic) ? `General Sale "${promo.title}"` : `Promo code ${promo.code}`} has been reactivated.`,
+  });
 });

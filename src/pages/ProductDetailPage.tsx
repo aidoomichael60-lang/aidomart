@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, Copy, Heart, Layers, MapPin, MessageSquare, Pencil, Send, ShoppingCart, Star, Store, Tag, X, ZoomIn } from 'lucide-react';
+import { ArrowLeft, ChevronLeft, ChevronRight, Gift, Heart, Layers, MapPin, MessageSquare, MoonStar, PartyPopper, Pencil, Send, ShoppingCart, Snowflake, Sparkles, Star, Store, X, Zap, ZoomIn } from 'lucide-react';
 import { apiRequest, subscribeDataChanged } from '../lib/api';
 import { trackViewItem } from '../lib/analytics';
 import { useAuth } from '../context/AuthContext';
@@ -9,7 +9,9 @@ import type { Product, ProductReview } from '../types/marketplace';
 import { SafeAssetImage } from '../components/SafeAssetImage';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { PromoTagGraphic } from '../components/PromoTagGraphic';
+import { getCampaignTheme } from '../utils/campaignTheme';
 import { WhatsAppIcon, buildWhatsAppShareMessageUrl, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { ReportReviewButton } from '../components/ReportReviewButton';
 
 interface ProductDetailPageProps {
   productId: number;
@@ -33,7 +35,6 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
   const [quantity, setQuantity] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [copiedPromoCode, setCopiedPromoCode] = useState(false);
   const lastViewedProductId = useRef<number | null>(null);
 
   const colorSwatchClass = (colorName: string) => {
@@ -68,6 +69,15 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
   const [chatSending, setChatSending] = useState(false);
   const [chatFeedback, setChatFeedback] = useState('');
   const [chatErr, setChatErr] = useState('');
+
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxOpen]);
 
   const loadProduct = useCallback(async () => {
     setLoading((prev) => (product ? prev : true));
@@ -204,6 +214,8 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
             {product.activePromo && (
               <PromoTagGraphic
                 discountPercent={product.activePromo.discountPercent}
+                campaignType={product.activePromo.campaignType}
+                title={product.activePromo.title}
                 size="lg"
                 className="absolute top-3 left-3 z-10"
               />
@@ -259,49 +271,78 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
             <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0B1F3A] mt-2 break-words">
               {product.title}
             </h1>
-            {product.activePromo ? (
-              <div className="mt-2.5 sm:mt-3 space-y-2.5">
-                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-                  <span className="text-xl sm:text-2xl font-mono font-bold text-[#EA580C] tabular-nums">
-                    GHS {product.activePromo.discountedPrice.toFixed(2)}
-                  </span>
-                  <span className="text-sm sm:text-base font-mono text-slate-400 line-through tabular-nums">
-                    GHS {product.price.toFixed(2)}
-                  </span>
-                </div>
+            {product.activePromo ? (() => {
+              const promoTheme = getCampaignTheme(product.activePromo.campaignType, product.activePromo.title);
+              const isDarkBanner = promoTheme.id === 'newyear' || promoTheme.id === 'blackfriday';
+              const BannerIcon =
+                promoTheme.id === 'christmas'
+                  ? Snowflake
+                  : promoTheme.id === 'valentine'
+                    ? Heart
+                    : promoTheme.id === 'eid'
+                      ? MoonStar
+                      : promoTheme.id === 'flash' || promoTheme.id === 'blackfriday'
+                        ? Zap
+                        : promoTheme.id === 'welcome' || promoTheme.id === 'special'
+                          ? Gift
+                          : promoTheme.id === 'ghana'
+                            ? Star
+                            : PartyPopper;
+              const ruleNotes = [
+                product.activePromo.minOrderAmount && product.activePromo.minOrderAmount > 0
+                  ? `Min order GHS ${product.activePromo.minOrderAmount.toFixed(2)}`
+                  : null,
+                product.activePromo.maxDiscountAmount && product.activePromo.maxDiscountAmount > 0
+                  ? `Up to GHS ${product.activePromo.maxDiscountAmount.toFixed(2)} off`
+                  : null,
+              ].filter(Boolean);
 
-                <div className="rounded-xl border border-orange-200 bg-orange-50/75 p-3 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="min-w-0">
-                    <p className="inline-flex items-center gap-1.5 text-xs font-bold text-[#9A3412]">
-                      <Tag className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {product.activePromo.discountPercent}% OFF · {product.activePromo.title}
-                      </span>
-                    </p>
-                    <p className="text-[11px] text-slate-600 mt-0.5">
-                      Apply code at checkout to get this discount
-                      {product.activePromo.firstTimeOnly ? ' (First-time buyers of this store)' : ''}.
-                    </p>
+              return (
+                <div className="mt-2.5 sm:mt-3 space-y-2.5">
+                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                    <span className="text-xl sm:text-2xl font-mono font-bold text-[#EA580C] tabular-nums">
+                      GHS {product.activePromo.discountedPrice.toFixed(2)}
+                    </span>
+                    <span className="text-sm sm:text-base font-mono text-slate-400 line-through tabular-nums">
+                      GHS {product.price.toFixed(2)}
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(product.activePromo!.code).catch(() => {});
-                      setCopiedPromoCode(true);
-                      window.setTimeout(() => setCopiedPromoCode(false), 2000);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-[#EA580C] text-white text-xs font-mono font-bold transition-colors shrink-0"
-                  >
-                    <span>{product.activePromo.code}</span>
-                    {copiedPromoCode ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-300" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-orange-300" />
-                    )}
-                  </button>
+
+                  <div className={`relative overflow-hidden rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 ${promoTheme.bannerClass}`}>
+                    {/* Occasion-colored celebratory dots */}
+                    <span aria-hidden="true" className="w-2 h-2 rounded-full absolute top-2 right-16 pointer-events-none opacity-80" style={{ backgroundColor: promoTheme.confettiColors[0] }} />
+                    <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full absolute bottom-2 right-28 pointer-events-none opacity-80" style={{ backgroundColor: promoTheme.confettiColors[1] }} />
+                    <span aria-hidden="true" className="w-2 h-2 rounded-sm rotate-45 absolute top-2.5 left-[55%] pointer-events-none opacity-70" style={{ backgroundColor: promoTheme.confettiColors[2] }} />
+
+                    <div className="flex items-start gap-2.5 min-w-0 relative z-10">
+                      <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 shadow-sm ${promoTheme.iconBoxClass}`}>
+                        <BannerIcon className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className={`inline-flex flex-wrap items-center gap-1.5 text-xs sm:text-sm font-extrabold ${promoTheme.titleTextClass}`}>
+                          <Sparkles className="w-3.5 h-3.5 shrink-0 opacity-90" />
+                          <span>
+                            {product.activePromo.discountPercent}% OFF · {product.activePromo.title}
+                          </span>
+                        </p>
+                        <p className={`text-[11px] sm:text-xs mt-0.5 ${isDarkBanner ? 'text-slate-200' : 'text-slate-700'}`}>
+                          {promoTheme.tagline}
+                        </p>
+                        {ruleNotes.length > 0 && (
+                          <p className={`text-[11px] mt-1 font-medium ${isDarkBanner ? 'text-amber-200/90' : 'text-slate-600'}`}>
+                            {ruleNotes.join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <span className={`relative z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-mono font-extrabold shrink-0 shadow-sm ${promoTheme.chipClass}`}>
+                      <span>{promoTheme.badgeTag}</span>
+                      <span>-{product.activePromo.discountPercent}%</span>
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ) : (
+              );
+            })() : (
               <p className="text-xl sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-2.5 sm:mt-3">
                 GHS {product.price.toFixed(2)}
               </p>
@@ -531,7 +572,7 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
               <a
                 href={buildWhatsAppShareMessageUrl(
                   product.activePromo
-                    ? `Check out "${product.title}" on AIDOOMART for GHS ${product.activePromo.discountedPrice.toFixed(2)} (${product.activePromo.discountPercent}% OFF with code ${product.activePromo.code}): ${window.location.origin}/product/${product.id}`
+                    ? `SALE! Check out "${product.title}" on AIDOOMART for GHS ${product.activePromo.discountedPrice.toFixed(2)} (${product.activePromo.discountPercent}% OFF — applied automatically, no code needed!): ${window.location.origin}/product/${product.id}`
                     : `Check out "${product.title}" on AIDOOMART for GHS ${product.price.toFixed(2)}: ${window.location.origin}/product/${product.id}`
                 )}
                 target="_blank"
@@ -773,10 +814,13 @@ export function ProductDetailPage({ productId, onNavigate }: ProductDetailPagePr
                     <span className="text-sm font-semibold text-slate-900">{rev.buyerName}</span>
                     <span className="text-xs text-slate-500">· Verified Purchase</span>
                   </div>
-                  <div className="flex items-center gap-1 text-[#F97316]">
-                    {Array.from({ length: rev.rating }).map((_, idx) => (
-                      <Star key={idx} className="w-3.5 h-3.5 fill-current" />
-                    ))}
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1 text-[#F97316]">
+                      {Array.from({ length: rev.rating }).map((_, idx) => (
+                        <Star key={idx} className="w-3.5 h-3.5 fill-current" />
+                      ))}
+                    </div>
+                    <ReportReviewButton reviewId={rev.id} />
                   </div>
                 </div>
                 <p className="text-sm text-slate-700">{rev.comment}</p>

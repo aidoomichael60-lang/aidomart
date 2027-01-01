@@ -516,15 +516,23 @@ export const DEFAULT_POLICIES: Record<string, PolicyDocumentData> = {
         ],
       },
       {
-        heading: '5. Data Retention',
+        heading: '5. Data Retention & Account Deletion',
         paragraphs: [
           'Account records, order invoices, payment references, refund histories, and audit logs are retained for as long as your account remains active and as reasonably required for dispute resolution, accounting, fraud prevention, and statutory obligations.',
+          'You may permanently delete your account directly inside the app at any time by opening your Buyer Dashboard or Seller Dashboard, navigating to Account Settings / Business Profile, and using the Delete Account section (once all active orders are completed or cancelled). Upon deletion, your personal profile, login credentials, sessions, notifications, and saved wishlist are erased or anonymized immediately, while anonymized transaction receipts are retained strictly where legally required.',
         ],
       },
       {
-        heading: '6. Your Privacy Rights & Contact (Act 843)',
+        heading: '6. Community Safety, Reporting & Your Privacy Rights (Act 843)',
         paragraphs: [
-          'Guided by the principles of Ghana’s Data Protection Act, 2012 (Act 843), you may request access to, correction of, or deletion/closure of your personal account data (subject to mandatory transaction/audit retention) by contacting the AIDOOMART Administrator via our Contact Us page or published support email.',
+          'Guided by the principles of Ghana’s Data Protection Act, 2012 (Act 843), you may request access to, correction of, or deletion/closure of your personal account data by using the in-app Delete Account control or contacting the AIDOOMART Administrator via our Contact Us page or published support email.',
+          'If you notice an abusive, fraudulent, spam, or privacy-violating product review or comment, use the Report button displayed on that review to alert our moderation team for review and removal.',
+        ],
+      },
+      {
+        heading: '7. Cookies & Local Storage',
+        paragraphs: [
+          'AIDOOMART uses essential cookies strictly needed for secure sign-in, session protection, and shopping cart functionality. Optional analytics cookies (Google Analytics) are only activated if you choose Accept Analytics in the cookie preferences banner.',
         ],
       },
     ],

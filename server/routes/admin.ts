@@ -2,7 +2,16 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, createNotification, recordActivityLog, SINGLE_ADMIN_EMAIL } from '../db.ts';
+import {
+  db,
+  createNotification,
+  getDbIndexCount,
+  recordActivityLog,
+  recordAdminOversightLog,
+  SINGLE_ADMIN_EMAIL,
+} from '../db.ts';
+import { getCacheStats, invalidateMarketplaceCache } from '../cache.ts';
+import { getJobQueueStats } from '../jobs.ts';
 import {
   createRateLimiter,
   escapeHtml,
@@ -32,8 +41,89 @@ import {
   scanAndCleanDuplicates,
   setPlatformSettingValue,
 } from '../productModeration.ts';
+import { computePlatformCampaignStatus } from '../promoEngine.ts';
 
 export const adminRouter = Router();
+
+function getClientIp(req: Request): string {
+  return String(req.headers['x-forwarded-for'] || req.ip || '')
+    .split(',')[0]
+    .trim()
+    .slice(0, 80);
+}
+
+function logAdminAction(
+  req: Request,
+  params: {
+    category:
+      | 'login'
+      | 'sellers'
+      | 'documents'
+      | 'users'
+      | 'products'
+      | 'categories'
+      | 'promotions'
+      | 'refunds'
+      | 'complaints'
+      | 'content'
+      | 'settings'
+      | 'admins';
+    actionType: string;
+    targetType?: string | null;
+    targetId?: string | number | null;
+    summary: string;
+    details?: string | null;
+  }
+) {
+  const actor = req.authUser;
+  if (!actor) return;
+  recordAdminOversightLog({
+    actorUserId: actor.id,
+    actorName: actor.fullName,
+    actorEmail: actor.email,
+    actorIsMainAdmin: Boolean(actor.isMainAdmin),
+    category: params.category,
+    actionType: params.actionType,
+    targetType: params.targetType ?? null,
+    targetId: params.targetId ?? null,
+    summary: params.summary,
+    details: params.details ?? null,
+    ipAddress: getClientIp(req),
+  });
+}
+
+function buildPlatformCampaignsData() {
+  const rows = db
+    .prepare(
+      `SELECT pc.*, u.full_name AS created_by_name, u.email AS created_by_email
+       FROM platform_campaigns pc
+       LEFT JOIN users u ON u.id = pc.created_by_user_id
+       ORDER BY pc.is_active DESC, pc.discount_percent DESC, pc.id DESC`
+    )
+    .all() as Array<Record<string, any>>;
+
+  return rows.map((r) => ({
+    id: Number(r.id),
+    title: String(r.title || ''),
+    campaignType: String(r.campaign_type || 'Newcomer Welcome'),
+    discountPercent: Number(r.discount_percent || 0),
+    audience: r.audience === 'all_buyers' ? 'all_buyers' : 'new_buyers',
+    newAccountDays: Number(r.new_account_days ?? 30),
+    maxOrdersPerBuyer: Number(r.max_orders_per_buyer ?? 1),
+    minOrderAmount: Number(r.min_order_amount || 0),
+    maxDiscountAmount: Number(r.max_discount_amount || 0),
+    startsAt: r.starts_at || null,
+    expiresAt: r.expires_at || null,
+    isActive: Boolean(r.is_active),
+    effectiveStatus: computePlatformCampaignStatus({
+      starts_at: r.starts_at,
+      expires_at: r.expires_at,
+      is_active: Number(r.is_active),
+    }),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+}
 
 const adminSensitiveLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
@@ -43,7 +133,39 @@ const adminSensitiveLimiter = createRateLimiter({
 
 adminRouter.use(requireAuth, requireRole('admin'));
 
-function buildOverviewData() {
+// Keep cached public marketplace endpoints fresh whenever an administrator modifies data
+adminRouter.use((req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        invalidateMarketplaceCache();
+      }
+    });
+  }
+  next();
+});
+
+adminRouter.get('/scale-status', requireMainAdmin, (_req: Request, res: Response) => {
+  const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
+  return res.json({
+    cache: getCacheStats(),
+    queue: getJobQueueStats(),
+    database: {
+      engine: 'sqlite',
+      storage: isServerless ? 'netlify-blobs (optimistic ETag sync)' : 'local-disk',
+      indexCount: getDbIndexCount(),
+      postgresReadyEnv: Boolean((process.env.DATABASE_URL || '').trim()),
+    },
+    scaling: {
+      horizontalAppReady: true,
+      sharedRedisConfigured: getCacheStats().backend === 'redis+memory',
+      loadTestCommand: 'npm run loadtest',
+    },
+  });
+});
+
+function buildOverviewData(viewer?: { id: number; isMainAdmin: boolean }) {
+  const isMain = Boolean(viewer?.isMainAdmin);
   const counts = db
     .prepare(
       `SELECT
@@ -78,15 +200,27 @@ function buildOverviewData() {
     )
     .all();
 
-  const activityLogs = db
-    .prepare(
-      `SELECT id, actor_user_id AS actorUserId, actor_email AS actorEmail, actor_role AS actorRole,
-              event_type AS eventType, summary, details, created_at AS createdAt
-       FROM activity_logs
-       ORDER BY id DESC
-       LIMIT 50`
-    )
-    .all();
+  const activityLogs = isMain
+    ? db
+        .prepare(
+          `SELECT id, actor_user_id AS actorUserId, actor_email AS actorEmail, actor_role AS actorRole,
+                  event_type AS eventType, summary, details, created_at AS createdAt
+           FROM activity_logs
+           ORDER BY id DESC
+           LIMIT 50`
+        )
+        .all()
+    : db
+        .prepare(
+          `SELECT id, actor_user_id AS actorUserId, actor_email AS actorEmail, actor_role AS actorRole,
+                  event_type AS eventType, summary, details, created_at AS createdAt
+           FROM activity_logs
+           WHERE (actor_role != 'admin' OR actor_user_id = ?)
+             AND event_type NOT IN ('admin_created', 'admin_password_reset', 'admin_access_revoked', 'main_admin_password_updated')
+           ORDER BY id DESC
+           LIMIT 50`
+        )
+        .all(viewer?.id ?? -1);
 
   const brevoConfigured = Boolean(process.env.BREVO_API_KEY?.trim());
   const promoCreatorPolicy = getPlatformSetting('promo_creator_policy', 'seller');
@@ -156,31 +290,58 @@ function buildSellersData() {
            WHEN 'Approved' THEN 4
            ELSE 5
          END,
-         sp.updated_at DESC`
+         sp.updated_at DESC
+         LIMIT 200`
     )
     .all() as Record<string, any>[];
 
-  return rows.map((row) => {
-    const documents = db
-      .prepare(
-        `SELECT id, original_name AS originalName, mime_type AS mimeType, size_bytes AS sizeBytes,
-                doc_type AS docType, uploaded_at AS uploadedAt
-         FROM seller_documents WHERE seller_profile_id = ? ORDER BY uploaded_at DESC`
-      )
-      .all(row.id);
+  const sellerProfileIds = rows.map((r) => Number(r.id)).filter((id) => Number.isFinite(id) && id > 0);
+  const docsByProfileId = new Map<number, Record<string, any>[]>();
+  const logsByProfileId = new Map<number, Record<string, any>[]>();
 
-    const auditLogs = db
+  if (sellerProfileIds.length > 0) {
+    const placeholders = sellerProfileIds.map(() => '?').join(',');
+    const allDocs = db
       .prepare(
-        `SELECT sal.id, sal.action, sal.previous_status AS previousStatus, sal.new_status AS newStatus,
+        `SELECT seller_profile_id AS sellerProfileId, id, original_name AS originalName,
+                mime_type AS mimeType, size_bytes AS sizeBytes,
+                doc_type AS docType, uploaded_at AS uploadedAt
+         FROM seller_documents
+         WHERE seller_profile_id IN (${placeholders})
+         ORDER BY uploaded_at DESC`
+      )
+      .all(...sellerProfileIds) as Record<string, any>[];
+    for (const d of allDocs) {
+      const key = Number(d.sellerProfileId);
+      const bucket = docsByProfileId.get(key) || [];
+      bucket.push(d);
+      docsByProfileId.set(key, bucket);
+    }
+
+    const allLogs = db
+      .prepare(
+        `SELECT sal.seller_profile_id AS sellerProfileId, sal.id, sal.action,
+                sal.previous_status AS previousStatus, sal.new_status AS newStatus,
                 sal.verified_badge_state AS verifiedBadgeState,
                 sal.physical_inspection_conducted AS physicalInspectionConducted,
                 sal.notes, sal.created_at AS createdAt, COALESCE(u.full_name, 'System') AS actorName
          FROM seller_audit_logs sal
          LEFT JOIN users u ON u.id = sal.actor_user_id
-         WHERE sal.seller_profile_id = ?
+         WHERE sal.seller_profile_id IN (${placeholders})
          ORDER BY sal.created_at DESC, sal.id DESC`
       )
-      .all(row.id);
+      .all(...sellerProfileIds) as Record<string, any>[];
+    for (const l of allLogs) {
+      const key = Number(l.sellerProfileId);
+      const bucket = logsByProfileId.get(key) || [];
+      bucket.push(l);
+      logsByProfileId.set(key, bucket);
+    }
+  }
+
+  return rows.map((row) => {
+    const documents = docsByProfileId.get(Number(row.id)) || [];
+    const auditLogs = logsByProfileId.get(Number(row.id)) || [];
 
     return {
       id: row.id,
@@ -246,18 +407,33 @@ function buildRefundsData() {
            WHEN 'Processing Paystack Refund' THEN 6
            ELSE 7
          END,
-         rr.updated_at DESC`
+         rr.updated_at DESC
+         LIMIT 200`
     )
     .all() as Record<string, any>[];
 
-  const eventStmt = db.prepare(
-    `SELECT re.id, re.stage, re.actor_role AS actorRole, COALESCE(u.full_name, 'System') AS actorName,
-            re.note, re.created_at AS createdAt
-     FROM refund_events re
-     LEFT JOIN users u ON u.id = re.actor_user_id
-     WHERE re.refund_request_id = ?
-     ORDER BY re.created_at DESC, re.id DESC`
-  );
+  const refundIds = rows.map((r) => Number(r.id)).filter((id) => Number.isFinite(id) && id > 0);
+  const eventsByRefundId = new Map<number, Record<string, any>[]>();
+
+  if (refundIds.length > 0) {
+    const placeholders = refundIds.map(() => '?').join(',');
+    const allEvents = db
+      .prepare(
+        `SELECT re.refund_request_id AS refundRequestId, re.id, re.stage, re.actor_role AS actorRole,
+                COALESCE(u.full_name, 'System') AS actorName, re.note, re.created_at AS createdAt
+         FROM refund_events re
+         LEFT JOIN users u ON u.id = re.actor_user_id
+         WHERE re.refund_request_id IN (${placeholders})
+         ORDER BY re.created_at DESC, re.id DESC`
+      )
+      .all(...refundIds) as Record<string, any>[];
+    for (const ev of allEvents) {
+      const key = Number(ev.refundRequestId);
+      const bucket = eventsByRefundId.get(key) || [];
+      bucket.push(ev);
+      eventsByRefundId.set(key, bucket);
+    }
+  }
 
   return rows.map((r) => ({
     id: r.id,
@@ -285,7 +461,7 @@ function buildRefundsData() {
     refundedAt: r.refunded_at || null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
-    events: eventStmt.all(r.id),
+    events: eventsByRefundId.get(Number(r.id)) || [],
   }));
 }
 
@@ -305,7 +481,8 @@ function buildAdminProductsData() {
        JOIN categories c ON c.id = p.category_id
        JOIN seller_profiles sp ON sp.user_id = p.seller_id
        JOIN users u ON u.id = p.seller_id
-       ORDER BY p.created_at DESC`
+       ORDER BY p.created_at DESC
+       LIMIT 300`
     )
     .all() as Array<Record<string, any>>;
 
@@ -356,7 +533,9 @@ function buildAdminProductsData() {
 
 adminRouter.get('/bootstrap', (req: Request, res: Response) => {
   const ref = sanitizeText(req.query.ref, 60);
-  const overview = buildOverviewData();
+  const overview = buildOverviewData(
+    req.authUser ? { id: req.authUser.id, isMainAdmin: Boolean(req.authUser.isMainAdmin) } : undefined
+  );
   const sellers = buildSellersData();
 
   const users = db
@@ -367,7 +546,8 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
               sp.business_name AS businessName
        FROM users u
        LEFT JOIN seller_profiles sp ON sp.user_id = u.id
-       ORDER BY u.created_at DESC`
+       ORDER BY u.created_at DESC
+       LIMIT 300`
     )
     .all()
     .map((u: any) => ({
@@ -388,7 +568,8 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
        FROM seller_promotions pr
        JOIN seller_profiles sp ON sp.user_id = pr.seller_id
        LEFT JOIN products p ON p.id = pr.product_id
-       ORDER BY pr.created_at DESC`
+       ORDER BY pr.created_at DESC
+       LIMIT 200`
     )
     .all();
 
@@ -427,7 +608,8 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
        LEFT JOIN seller_profiles sp_rep ON sp_rep.user_id = c.reporter_id
        LEFT JOIN orders o ON o.id = c.order_id
        LEFT JOIN seller_profiles sp ON sp.user_id = c.target_seller_id
-       ORDER BY c.created_at DESC`
+       ORDER BY c.created_at DESC
+       LIMIT 200`
     )
     .all();
 
@@ -441,6 +623,8 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     mainAdminHasPassword = Boolean(me?.password_hash && me.password_hash.trim().length > 0);
   }
 
+  const platformCampaigns = buildPlatformCampaignsData();
+
   return res.json({
     overview,
     sellers,
@@ -448,6 +632,7 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
     products,
     categories,
     promotions,
+    platformCampaigns,
     orders,
     complaints,
     refunds,
@@ -455,8 +640,351 @@ adminRouter.get('/bootstrap', (req: Request, res: Response) => {
   });
 });
 
-adminRouter.get('/overview', (_req: Request, res: Response) => {
-  return res.json(buildOverviewData());
+adminRouter.get('/overview', (req: Request, res: Response) => {
+  return res.json(
+    buildOverviewData(
+      req.authUser ? { id: req.authUser.id, isMainAdmin: Boolean(req.authUser.isMainAdmin) } : undefined
+    )
+  );
+});
+
+// Secret Main-Admin-only oversight log endpoint (strictly inaccessible to delegated admins)
+adminRouter.get('/oversight', requireMainAdmin, (req: Request, res: Response) => {
+  const adminIdParam = req.query.adminId ? parsePositiveIntId(req.query.adminId) : null;
+  const categoryParam = sanitizeText(req.query.category, 40).toLowerCase();
+  const includeMain = req.query.includeMain === '1' || req.query.includeMain === 'true';
+
+  const delegatedAdminsRaw = db
+    .prepare(
+      `SELECT id, full_name AS fullName, email, phone, account_status AS accountStatus, created_at AS createdAt
+       FROM users
+       WHERE role = 'admin' AND is_main_admin = 0 AND LOWER(email) != ?
+       ORDER BY created_at DESC`
+    )
+    .all(SINGLE_ADMIN_EMAIL) as Array<{
+    id: number;
+    fullName: string;
+    email: string;
+    phone: string | null;
+    accountStatus: string;
+    createdAt: string;
+  }>;
+
+  const statsStmt = db.prepare(
+    `SELECT
+       COUNT(*) AS totalActions,
+       SUM(CASE WHEN action_type = 'seller_review_approved' THEN 1 ELSE 0 END) AS sellersApproved,
+       SUM(CASE WHEN action_type IN ('seller_review_rejected', 'seller_review_suspended') THEN 1 ELSE 0 END) AS sellersRejectedOrSuspended,
+       SUM(CASE WHEN action_type = 'seller_review_additional_information_required' THEN 1 ELSE 0 END) AS sellersInfoRequested,
+       SUM(CASE WHEN category = 'documents' THEN 1 ELSE 0 END) AS documentsViewed,
+       SUM(CASE WHEN category = 'products' THEN 1 ELSE 0 END) AS productsModerated,
+       SUM(CASE WHEN category = 'refunds' THEN 1 ELSE 0 END) AS refundsDecided,
+       SUM(CASE WHEN category = 'promotions' THEN 1 ELSE 0 END) AS promotionsManaged,
+       SUM(CASE WHEN category = 'users' THEN 1 ELSE 0 END) AS userStatusChanges,
+       MAX(CASE WHEN category = 'login' THEN created_at ELSE NULL END) AS lastLoginAt,
+       MAX(created_at) AS lastActionAt
+     FROM admin_oversight_logs
+     WHERE actor_user_id = ?`
+  );
+
+  const delegatedAdmins = delegatedAdminsRaw.map((adm) => {
+    const st = statsStmt.get(adm.id) as Record<string, any>;
+    return {
+      ...adm,
+      stats: {
+        totalActions: Number(st?.totalActions || 0),
+        sellersApproved: Number(st?.sellersApproved || 0),
+        sellersRejectedOrSuspended: Number(st?.sellersRejectedOrSuspended || 0),
+        sellersInfoRequested: Number(st?.sellersInfoRequested || 0),
+        documentsViewed: Number(st?.documentsViewed || 0),
+        productsModerated: Number(st?.productsModerated || 0),
+        refundsDecided: Number(st?.refundsDecided || 0),
+        promotionsManaged: Number(st?.promotionsManaged || 0),
+        userStatusChanges: Number(st?.userStatusChanges || 0),
+        lastLoginAt: st?.lastLoginAt || null,
+        lastActionAt: st?.lastActionAt || null,
+      },
+    };
+  });
+
+  const whereClauses: string[] = [];
+  const params: any[] = [];
+  if (!includeMain) {
+    whereClauses.push(`actor_is_main_admin = 0`);
+  }
+  if (adminIdParam) {
+    whereClauses.push(`actor_user_id = ?`);
+    params.push(adminIdParam);
+  }
+  if (categoryParam && categoryParam !== 'all') {
+    whereClauses.push(`category = ?`);
+    params.push(categoryParam);
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const logs = db
+    .prepare(
+      `SELECT id, actor_user_id AS actorUserId, actor_name AS actorName, actor_email AS actorEmail,
+              actor_is_main_admin AS actorIsMainAdmin, category, action_type AS actionType,
+              target_type AS targetType, target_id AS targetId, summary, details,
+              ip_address AS ipAddress, created_at AS createdAt
+       FROM admin_oversight_logs
+       ${whereSql}
+       ORDER BY id DESC
+       LIMIT 300`
+    )
+    .all(...params)
+    .map((row: any) => ({ ...row, actorIsMainAdmin: Boolean(row.actorIsMainAdmin) }));
+
+  return res.json({ delegatedAdmins, logs });
+});
+
+// Platform-Wide Newcomer Welcome & Occasion Discount Campaigns
+adminRouter.get('/platform-campaigns', (_req: Request, res: Response) => {
+  return res.json({ campaigns: buildPlatformCampaignsData() });
+});
+
+adminRouter.post('/platform-campaigns', (req: Request, res: Response) => {
+  const title = sanitizeText(req.body?.title, 100);
+  const campaignType = sanitizeText(req.body?.campaignType, 50) || 'Newcomer Welcome';
+  const discountPercent = Number(Number(req.body?.discountPercent).toFixed(2));
+  const audience = req.body?.audience === 'all_buyers' ? 'all_buyers' : 'new_buyers';
+  const newAccountDaysRaw = Number(req.body?.newAccountDays ?? 30);
+  const newAccountDays =
+    audience === 'new_buyers'
+      ? Number.isFinite(newAccountDaysRaw)
+        ? Math.max(0, Math.min(365, Math.floor(newAccountDaysRaw)))
+        : 30
+      : 0;
+  // Simplified newcomer rule: strictly 1st qualifying order only
+  const maxOrdersPerBuyer = audience === 'new_buyers' ? 1 : 0;
+  const minOrderAmountRaw = Number(req.body?.minOrderAmount ?? 0);
+  const maxDiscountAmountRaw = Number(req.body?.maxDiscountAmount ?? 0);
+  if (!Number.isFinite(minOrderAmountRaw) || minOrderAmountRaw < 0 || minOrderAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Minimum order spend must be between GHS 0 and GHS 1,000,000.' });
+  }
+  if (!Number.isFinite(maxDiscountAmountRaw) || maxDiscountAmountRaw < 0 || maxDiscountAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Maximum discount cap must be between GHS 0 and GHS 1,000,000.' });
+  }
+  const minOrderAmount = Number(minOrderAmountRaw.toFixed(2));
+  const maxDiscountAmount = Number(maxDiscountAmountRaw.toFixed(2));
+  const startsAtRaw = sanitizeText(req.body?.startsAt, 40);
+  const expiresAtRaw = sanitizeText(req.body?.expiresAt, 40);
+  const isActive = req.body?.isActive === false ? 0 : 1;
+
+  if (title.length < 3) {
+    return res.status(400).json({ error: 'Enter a clear campaign name (at least 3 characters).' });
+  }
+  if (!Number.isFinite(discountPercent) || discountPercent < 1 || discountPercent > 90) {
+    return res.status(400).json({ error: 'Discount percentage must be between 1% and 90%.' });
+  }
+  const startsAt = startsAtRaw ? new Date(startsAtRaw).toISOString() : null;
+  const expiresAt = expiresAtRaw ? new Date(expiresAtRaw).toISOString() : null;
+  if (startsAtRaw && Number.isNaN(Date.parse(startsAtRaw))) {
+    return res.status(400).json({ error: 'Invalid start date.' });
+  }
+  if (expiresAtRaw && Number.isNaN(Date.parse(expiresAtRaw))) {
+    return res.status(400).json({ error: 'Invalid end date.' });
+  }
+  if (startsAt && expiresAt && Date.parse(expiresAt) <= Date.parse(startsAt)) {
+    return res.status(400).json({ error: 'End date must be after the start date.' });
+  }
+
+  const ins = db
+    .prepare(
+      `INSERT INTO platform_campaigns (
+        title, campaign_type, discount_percent, audience, new_account_days,
+        max_orders_per_buyer, min_order_amount, max_discount_amount,
+        starts_at, expires_at, is_active, created_by_user_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      title,
+      campaignType,
+      discountPercent,
+      audience,
+      newAccountDays,
+      maxOrdersPerBuyer,
+      minOrderAmount,
+      maxDiscountAmount,
+      startsAt,
+      expiresAt,
+      isActive,
+      req.authUser!.id
+    );
+
+  const createdId = Number(ins.lastInsertRowid);
+  const capDetails = [
+    minOrderAmount > 0 ? `Min spend GHS ${minOrderAmount.toFixed(2)}` : null,
+    maxDiscountAmount > 0 ? `Max off GHS ${maxDiscountAmount.toFixed(2)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  logAdminAction(req, {
+    category: 'promotions',
+    actionType: 'platform_campaign_created',
+    targetType: 'platform_campaign',
+    targetId: createdId,
+    summary: `Created platform discount "${title}" (${discountPercent}% OFF)`,
+    details: [
+      audience === 'new_buyers'
+        ? `New buyers · 1st order only · Window: ${newAccountDays === 0 ? 'Any time before 1st order' : `${newAccountDays} days`}`
+        : `All shoppers · ${campaignType}`,
+      capDetails,
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  });
+
+  return res.status(201).json({
+    id: createdId,
+    message: `Platform campaign "${title}" created.`,
+    campaigns: buildPlatformCampaignsData(),
+  });
+});
+
+adminRouter.put('/platform-campaigns/:id', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid campaign ID.' });
+  const existing = db.prepare(`SELECT * FROM platform_campaigns WHERE id = ?`).get(id) as
+    | Record<string, any>
+    | undefined;
+  if (!existing) return res.status(404).json({ error: 'Campaign not found.' });
+
+  const title = sanitizeText(req.body?.title, 100);
+  const campaignType = sanitizeText(req.body?.campaignType, 50) || existing.campaign_type;
+  const discountPercent = Number(Number(req.body?.discountPercent).toFixed(2));
+  const audience = req.body?.audience === 'all_buyers' ? 'all_buyers' : 'new_buyers';
+  const newAccountDaysRaw = Number(req.body?.newAccountDays ?? existing.new_account_days ?? 30);
+  const newAccountDays =
+    audience === 'new_buyers'
+      ? Number.isFinite(newAccountDaysRaw)
+        ? Math.max(0, Math.min(365, Math.floor(newAccountDaysRaw)))
+        : 30
+      : 0;
+  const maxOrdersPerBuyer = audience === 'new_buyers' ? 1 : 0;
+  const minOrderAmountRaw = Number(req.body?.minOrderAmount ?? existing.min_order_amount ?? 0);
+  const maxDiscountAmountRaw = Number(req.body?.maxDiscountAmount ?? existing.max_discount_amount ?? 0);
+  if (!Number.isFinite(minOrderAmountRaw) || minOrderAmountRaw < 0 || minOrderAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Minimum order spend must be between GHS 0 and GHS 1,000,000.' });
+  }
+  if (!Number.isFinite(maxDiscountAmountRaw) || maxDiscountAmountRaw < 0 || maxDiscountAmountRaw > 1_000_000) {
+    return res.status(400).json({ error: 'Maximum discount cap must be between GHS 0 and GHS 1,000,000.' });
+  }
+  const minOrderAmount = Number(minOrderAmountRaw.toFixed(2));
+  const maxDiscountAmount = Number(maxDiscountAmountRaw.toFixed(2));
+  const startsAtRaw =
+    req.body?.startsAt !== undefined ? sanitizeText(req.body.startsAt, 40) : existing.starts_at || '';
+  const expiresAtRaw =
+    req.body?.expiresAt !== undefined ? sanitizeText(req.body.expiresAt, 40) : existing.expires_at || '';
+  const isActive =
+    typeof req.body?.isActive === 'boolean' ? (req.body.isActive ? 1 : 0) : Number(existing.is_active);
+
+  if (title.length < 3) {
+    return res.status(400).json({ error: 'Enter a clear campaign name (at least 3 characters).' });
+  }
+  if (!Number.isFinite(discountPercent) || discountPercent < 1 || discountPercent > 90) {
+    return res.status(400).json({ error: 'Discount percentage must be between 1% and 90%.' });
+  }
+  const startsAt = startsAtRaw ? new Date(startsAtRaw).toISOString() : null;
+  const expiresAt = expiresAtRaw ? new Date(expiresAtRaw).toISOString() : null;
+  if (startsAtRaw && Number.isNaN(Date.parse(startsAtRaw))) {
+    return res.status(400).json({ error: 'Invalid start date.' });
+  }
+  if (expiresAtRaw && Number.isNaN(Date.parse(expiresAtRaw))) {
+    return res.status(400).json({ error: 'Invalid end date.' });
+  }
+  if (startsAt && expiresAt && Date.parse(expiresAt) <= Date.parse(startsAt)) {
+    return res.status(400).json({ error: 'End date must be after the start date.' });
+  }
+
+  db.prepare(
+    `UPDATE platform_campaigns
+     SET title = ?, campaign_type = ?, discount_percent = ?, audience = ?,
+         new_account_days = ?, max_orders_per_buyer = ?,
+         min_order_amount = ?, max_discount_amount = ?,
+         starts_at = ?, expires_at = ?,
+         is_active = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    title,
+    campaignType,
+    discountPercent,
+    audience,
+    newAccountDays,
+    maxOrdersPerBuyer,
+    minOrderAmount,
+    maxDiscountAmount,
+    startsAt,
+    expiresAt,
+    isActive,
+    id
+  );
+
+  logAdminAction(req, {
+    category: 'promotions',
+    actionType: 'platform_campaign_updated',
+    targetType: 'platform_campaign',
+    targetId: id,
+    summary: `Updated platform discount "${title}" (${discountPercent}% OFF)`,
+    details: `Was ${existing.discount_percent}% (${existing.audience}) -> Now ${discountPercent}% (${audience}, Min GHS ${minOrderAmount.toFixed(2)}, Cap GHS ${maxDiscountAmount.toFixed(2)}, Active: ${Boolean(isActive)})`,
+  });
+
+  return res.json({
+    message: `Platform campaign "${title}" updated.`,
+    campaigns: buildPlatformCampaignsData(),
+  });
+});
+
+adminRouter.patch('/platform-campaigns/:id/toggle', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid campaign ID.' });
+  const existing = db.prepare(`SELECT id, title, is_active FROM platform_campaigns WHERE id = ?`).get(id) as
+    | { id: number; title: string; is_active: number }
+    | undefined;
+  if (!existing) return res.status(404).json({ error: 'Campaign not found.' });
+
+  const nextActive = typeof req.body?.isActive === 'boolean' ? (req.body.isActive ? 1 : 0) : existing.is_active ? 0 : 1;
+  db.prepare(`UPDATE platform_campaigns SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    nextActive,
+    id
+  );
+
+  logAdminAction(req, {
+    category: 'promotions',
+    actionType: 'platform_campaign_toggled',
+    targetType: 'platform_campaign',
+    targetId: id,
+    summary: `${nextActive ? 'Enabled' : 'Paused'} platform discount "${existing.title}"`,
+  });
+
+  return res.json({
+    message: nextActive ? `Campaign "${existing.title}" is now active.` : `Campaign "${existing.title}" paused.`,
+    campaigns: buildPlatformCampaignsData(),
+  });
+});
+
+adminRouter.delete('/platform-campaigns/:id', (req: Request, res: Response) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid campaign ID.' });
+  const existing = db.prepare(`SELECT id, title, discount_percent FROM platform_campaigns WHERE id = ?`).get(id) as
+    | { id: number; title: string; discount_percent: number }
+    | undefined;
+  if (!existing) return res.status(404).json({ error: 'Campaign not found.' });
+
+  db.prepare(`DELETE FROM platform_campaigns WHERE id = ?`).run(id);
+  logAdminAction(req, {
+    category: 'promotions',
+    actionType: 'platform_campaign_deleted',
+    targetType: 'platform_campaign',
+    targetId: id,
+    summary: `Deleted platform discount "${existing.title}" (${existing.discount_percent}% OFF)`,
+  });
+
+  return res.json({
+    message: `Campaign "${existing.title}" deleted.`,
+    campaigns: buildPlatformCampaignsData(),
+  });
 });
 
 adminRouter.put('/settings', (req: Request, res: Response) => {
@@ -500,6 +1028,14 @@ adminRouter.put('/settings', (req: Request, res: Response) => {
     setPlatformSettingValue('auto_remove_duplicates', req.body.autoRemoveDuplicates ? 'true' : 'false');
   }
 
+  logAdminAction(req, {
+    category: 'settings',
+    actionType: 'settings_updated',
+    targetType: 'platform_settings',
+    summary: 'Updated platform & security configuration',
+    details: Object.keys(req.body || {}).join(', '),
+  });
+
   return res.json({ message: 'Platform settings updated.' });
 });
 
@@ -534,6 +1070,15 @@ adminRouter.get('/documents/:docId', (req: Request, res: Response) => {
     ? doc.mime_type.toLowerCase()
     : 'application/octet-stream';
   const cleanDispositionName = safeName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  logAdminAction(req, {
+    category: 'documents',
+    actionType: 'seller_document_viewed',
+    targetType: 'seller_document',
+    targetId: docId,
+    summary: `Viewed seller verification document: ${doc.original_name}`,
+    details: safeName,
+  });
 
   res.setHeader('Content-Type', safeMime);
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -636,6 +1181,21 @@ adminRouter.post('/sellers/:profileId/review', async (req: Request, res: Respons
     details: adminFeedback || profile.email,
   });
 
+  logAdminAction(req, {
+    category: 'sellers',
+    actionType: `seller_review_${newStatus.toLowerCase().replace(/\s+/g, '_')}`,
+    targetType: 'seller_profile',
+    targetId: profileId,
+    summary: `${profile.business_name}: ${profile.application_status} → ${newStatus}${grantVerifiedBadge ? ' (Verified Badge)' : ''}`,
+    details: [
+      `Seller Email: ${profile.email}`,
+      physicalInspectionConducted ? `Physical Inspection: Yes (${physicalInspectionDate || 'recorded'})` : '',
+      adminFeedback ? `Notes: ${adminFeedback}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | '),
+  });
+
   const baseUrl = getAppBaseUrl(req);
   const emailRes = await sendTransactionalEmail({
     toEmail: profile.email,
@@ -671,7 +1231,8 @@ adminRouter.get('/users', (_req: Request, res: Response) => {
               sp.business_name AS businessName
        FROM users u
        LEFT JOIN seller_profiles sp ON sp.user_id = u.id
-       ORDER BY u.created_at DESC`
+       ORDER BY u.created_at DESC
+       LIMIT 300`
     )
     .all()
     .map((u: any) => ({
@@ -735,6 +1296,14 @@ adminRouter.patch('/users/:id/status', (req: Request, res: Response) => {
     eventType: 'admin_user_status_changed',
     summary: `Updated account status for ${target.email} (${target.role}) to ${accountStatus}`,
     details: `User #${targetId}`,
+  });
+
+  logAdminAction(req, {
+    category: 'users',
+    actionType: 'user_status_changed',
+    targetType: 'user',
+    targetId,
+    summary: `Set ${target.email} (${target.role}) status to ${accountStatus}`,
   });
 
   return res.json({ message: `Account status updated to ${accountStatus}.` });
@@ -975,6 +1544,13 @@ adminRouter.post('/products/scan-duplicates', (req: Request, res: Response) => {
     adminUserId: req.authUser!.id,
     adminEmail: req.authUser!.email,
   });
+  logAdminAction(req, {
+    category: 'products',
+    actionType: 'product_duplicate_scan',
+    targetType: 'catalog',
+    summary: `Ran duplicate product scan (${result.duplicatesFound} found, ${result.removedCount} removed)`,
+    details: `Auto-remove: ${autoRemove ? 'Yes' : 'No'}`,
+  });
   return res.json({
     message:
       result.duplicatesFound === 0
@@ -1045,6 +1621,14 @@ adminRouter.patch('/products/:id/moderate', async (req: Request, res: Response) 
       details: 'Moderation notice cleared.',
     });
 
+    logAdminAction(req, {
+      category: 'products',
+      actionType: 'product_restore',
+      targetType: 'product',
+      targetId: id,
+      summary: `Restored product "${product.title}" (${product.business_name})`,
+    });
+
     return res.json({ message: 'Product moderation cleared and listing restored.', moderationStatus: 'Approved' });
   }
 
@@ -1111,6 +1695,15 @@ adminRouter.patch('/products/:id/moderate', async (req: Request, res: Response) 
     eventType: `admin_product_${action}`,
     summary: `Set product "${product.title}" (#${id}) to ${nextStatus}`,
     details: `${product.business_name} — ${finalReason}`,
+  });
+
+  logAdminAction(req, {
+    category: 'products',
+    actionType: `product_${action}`,
+    targetType: 'product',
+    targetId: id,
+    summary: `Set product "${product.title}" to ${nextStatus} (${product.business_name})`,
+    details: finalReason,
   });
 
   const emailSubject =
@@ -1203,6 +1796,15 @@ adminRouter.delete('/products/:id', (req: Request, res: Response) => {
     details: hasOrders ? `Archived (has order history): ${reason}` : `Deleted permanently: ${reason}`,
   });
 
+  logAdminAction(req, {
+    category: 'products',
+    actionType: 'product_delete',
+    targetType: 'product',
+    targetId: id,
+    summary: `Removed product "${product.title}" (${product.business_name})`,
+    details: hasOrders ? `Archived (has order history): ${reason}` : `Deleted permanently: ${reason}`,
+  });
+
   return res.json({
     message: hasOrders
       ? 'Product had order history, so it was unpublished and permanently locked from public view.'
@@ -1227,6 +1829,13 @@ adminRouter.post('/categories', (req: Request, res: Response) => {
       slug,
       description
     );
+    logAdminAction(req, {
+      category: 'categories',
+      actionType: 'category_created',
+      targetType: 'category',
+      targetId: slug,
+      summary: `Created marketplace category "${name}"`,
+    });
     return res.status(201).json({ message: 'Category added.' });
   } catch {
     return res.status(409).json({ error: 'Category already exists.' });
@@ -1239,6 +1848,13 @@ adminRouter.patch('/categories/:id', (req: Request, res: Response) => {
   const active = req.body?.active ? 1 : 0;
   const upd = db.prepare(`UPDATE categories SET active = ? WHERE id = ?`).run(active, id);
   if (upd.changes === 0) return res.status(404).json({ error: 'Category not found.' });
+  logAdminAction(req, {
+    category: 'categories',
+    actionType: 'category_toggled',
+    targetType: 'category',
+    targetId: id,
+    summary: `${active ? 'Enabled' : 'Disabled'} marketplace category #${id}`,
+  });
   return res.json({ message: 'Category updated.' });
 });
 
@@ -1249,7 +1865,8 @@ adminRouter.get('/promotions', (_req: Request, res: Response) => {
        FROM seller_promotions pr
        JOIN seller_profiles sp ON sp.user_id = pr.seller_id
        LEFT JOIN products p ON p.id = pr.product_id
-       ORDER BY pr.created_at DESC`
+       ORDER BY pr.created_at DESC
+       LIMIT 200`
     )
     .all();
   return res.json({ promotions });
@@ -1269,6 +1886,14 @@ adminRouter.patch('/promotions/:id/review', (req: Request, res: Response) => {
     )
     .run(status, adminNote || null, id);
   if (upd.changes === 0) return res.status(404).json({ error: 'Promotion not found.' });
+  logAdminAction(req, {
+    category: 'promotions',
+    actionType: 'homepage_promotion_review',
+    targetType: 'seller_promotion',
+    targetId: id,
+    summary: `Set seller homepage promotion #${id} to ${status}`,
+    details: adminNote,
+  });
   return res.json({ message: `Promotion updated to ${status}.` });
 });
 
@@ -1358,6 +1983,14 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
          VALUES (?, 'Under Admin Review', ?, 'admin', ?)`
       ).run(refundId, admin.id, adminDecisionNote || 'Administrator opened review.');
     })();
+    logAdminAction(req, {
+      category: 'refunds',
+      actionType: 'refund_mark_review',
+      targetType: 'refund_request',
+      targetId: refundId,
+      summary: `Opened admin review on refund for ${row.order_reference}`,
+      details: adminDecisionNote,
+    });
     return res.json({ message: 'Refund moved to Under Admin Review.', stage: 'Under Admin Review' });
   }
 
@@ -1447,6 +2080,14 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
       ctaUrl: `${baseUrl}/buyer-dashboard/orders/${row.order_id}`,
     }).catch(() => {});
 
+    logAdminAction(req, {
+      category: 'refunds',
+      actionType: 'refund_rejected',
+      targetType: 'refund_request',
+      targetId: refundId,
+      summary: `Rejected refund claim for ${row.order_reference} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+      details: adminDecisionNote,
+    });
     return res.json({ message: 'Refund claim rejected and payment status restored.', stage: 'Admin Rejected' });
   }
 
@@ -1562,6 +2203,14 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
         ctaUrl: `${baseUrl}/buyer-dashboard/orders/${row.order_id}`,
       }).catch(() => {});
 
+      logAdminAction(req, {
+        category: 'refunds',
+        actionType: 'refund_approved_online',
+        targetType: 'refund_request',
+        targetId: refundId,
+        summary: `Approved online refund for ${row.order_reference} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+        details: `${nextStage} | ${adminDecisionNote}`,
+      });
       return res.json({
         message: isImmediateProcessed
           ? 'Refund approved by Admin and settled automatically.'
@@ -1637,6 +2286,15 @@ adminRouter.post('/refunds/:refundId/decide', async (req: Request, res: Response
     });
   })();
 
+  logAdminAction(req, {
+    category: 'refunds',
+    actionType: `refund_${decision}`,
+    targetType: 'refund_request',
+    targetId: refundId,
+    summary: `Refund ruling for ${row.order_reference}: ${nextStage} (GHS ${Number(row.amount_requested).toFixed(2)})`,
+    details: adminDecisionNote,
+  });
+
   return res.json({ message: `Refund updated to ${nextStage}.`, stage: nextStage });
 });
 
@@ -1654,7 +2312,8 @@ adminRouter.get('/complaints', (_req: Request, res: Response) => {
        LEFT JOIN seller_profiles sp_rep ON sp_rep.user_id = c.reporter_id
        LEFT JOIN orders o ON o.id = c.order_id
        LEFT JOIN seller_profiles sp ON sp.user_id = c.target_seller_id
-       ORDER BY c.created_at DESC`
+       ORDER BY c.created_at DESC
+       LIMIT 200`
     )
     .all();
   return res.json({ complaints });
@@ -1674,6 +2333,14 @@ adminRouter.patch('/complaints/:id', (req: Request, res: Response) => {
     )
     .run(status, adminNotes || null, id);
   if (upd.changes === 0) return res.status(404).json({ error: 'Complaint not found.' });
+  logAdminAction(req, {
+    category: 'complaints',
+    actionType: 'complaint_updated',
+    targetType: 'complaint',
+    targetId: id,
+    summary: `Updated complaint #${id} status to ${status}`,
+    details: adminNotes,
+  });
   return res.json({ message: 'Complaint record updated.' });
 });
 
@@ -1705,16 +2372,23 @@ adminRouter.get('/content', (_req: Request, res: Response) => {
               u.full_name AS buyerName, r.rating, r.comment, r.seller_response AS sellerResponse,
               COALESCE(r.is_public_hidden, 0) AS isPublicHidden,
               COALESCE(r.admin_moderation_note, '') AS adminModerationNote,
-              r.created_at AS createdAt
+              r.created_at AS createdAt,
+              (SELECT COUNT(*) FROM review_reports rr WHERE rr.review_id = r.id AND rr.status = 'Open') AS openReportCount,
+              (SELECT GROUP_CONCAT(DISTINCT rr.reason) FROM review_reports rr WHERE rr.review_id = r.id AND rr.status = 'Open') AS reportReasons
        FROM reviews r
        JOIN users u ON u.id = r.buyer_id
        JOIN products p ON p.id = r.product_id
        JOIN seller_profiles sp ON sp.user_id = p.seller_id
-       ORDER BY r.created_at DESC, r.id DESC
+       ORDER BY openReportCount DESC, r.created_at DESC, r.id DESC
        LIMIT 100`
     )
     .all()
-    .map((r: any) => ({ ...r, isPublicHidden: Boolean(r.isPublicHidden) }));
+    .map((r: any) => ({
+      ...r,
+      isPublicHidden: Boolean(r.isPublicHidden),
+      openReportCount: Number(r.openReportCount || 0),
+      reportReasons: r.reportReasons ? String(r.reportReasons) : '',
+    }));
 
   const customDocs = db
     .prepare(`SELECT slug, title, subtitle, sections_json AS sectionsJson, updated_at AS updatedAt FROM cms_documents`)
@@ -1790,6 +2464,13 @@ adminRouter.post('/faqs', (req: Request, res: Response) => {
     )
     .run(category, question, answer, sortOrder, isPublished);
 
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'faq_created',
+    targetType: 'faq',
+    targetId: Number(ins.lastInsertRowid),
+    summary: `Added FAQ entry (${category}): "${question}"`,
+  });
   return res.status(201).json({ id: Number(ins.lastInsertRowid), message: 'FAQ entry added.' });
 });
 
@@ -1823,6 +2504,13 @@ adminRouter.patch('/faqs/:id', (req: Request, res: Response) => {
      WHERE id = ?`
   ).run(category, question, answer, sortOrder, isPublished, id);
 
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'faq_updated',
+    targetType: 'faq',
+    targetId: id,
+    summary: `Updated FAQ entry #${id} (${category}): "${question}"`,
+  });
   return res.json({ message: 'FAQ entry updated.' });
 });
 
@@ -1831,6 +2519,13 @@ adminRouter.delete('/faqs/:id', (req: Request, res: Response) => {
   if (!id) return res.status(400).json({ error: 'Invalid FAQ ID.' });
   const del = db.prepare(`DELETE FROM faq_entries WHERE id = ?`).run(id);
   if (del.changes === 0) return res.status(404).json({ error: 'FAQ entry not found.' });
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'faq_deleted',
+    targetType: 'faq',
+    targetId: id,
+    summary: `Deleted FAQ entry #${id}`,
+  });
   return res.json({ message: 'FAQ entry deleted.' });
 });
 
@@ -1849,6 +2544,14 @@ adminRouter.patch('/contact-submissions/:id', (req: Request, res: Response) => {
     )
     .run(status, adminNotes, id);
   if (upd.changes === 0) return res.status(404).json({ error: 'Contact inquiry not found.' });
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'contact_submission_updated',
+    targetType: 'contact_submission',
+    targetId: id,
+    summary: `Updated contact inquiry #${id} to ${status}`,
+    details: adminNotes,
+  });
   return res.json({ message: `Inquiry updated to ${status}.` });
 });
 
@@ -1863,6 +2566,8 @@ adminRouter.patch('/reviews/:id/visibility', (req: Request, res: Response) => {
     .run(isPublicHidden, note, id);
   if (upd.changes === 0) return res.status(404).json({ error: 'Review not found.' });
 
+  db.prepare(`UPDATE review_reports SET status = 'Reviewed' WHERE review_id = ? AND status = 'Open'`).run(id);
+
   recordActivityLog({
     actorUserId: req.authUser!.id,
     actorEmail: req.authUser!.email,
@@ -1870,6 +2575,15 @@ adminRouter.patch('/reviews/:id/visibility', (req: Request, res: Response) => {
     eventType: 'admin_review_moderation',
     summary: `${isPublicHidden ? 'Hidden' : 'Restored'} customer review #${id} from public display`,
     details: note || 'Public Customer Feedback moderation',
+  });
+
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'review_visibility_changed',
+    targetType: 'review',
+    targetId: id,
+    summary: `${isPublicHidden ? 'Hidden' : 'Restored'} customer review #${id}`,
+    details: note,
   });
 
   return res.json({
@@ -1905,6 +2619,12 @@ adminRouter.put('/site-info', (req: Request, res: Response) => {
   setPlatformSettingValue('operating_region', operatingRegion);
   setPlatformSettingValue('public_gateway_notice', publicGatewayNotice);
 
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'site_info_updated',
+    targetType: 'platform_settings',
+    summary: `Updated public support & contact details (${email})`,
+  });
   return res.json({ message: 'Public support & contact details updated.' });
 });
 
@@ -1947,6 +2667,13 @@ adminRouter.put('/policies/:slug', (req: Request, res: Response) => {
        updated_at = datetime('now')`
   ).run(slug, title, subtitle, JSON.stringify(cleanSections), req.authUser!.id);
 
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'policy_updated',
+    targetType: 'policy',
+    targetId: slug,
+    summary: `Updated policy document "${title}"`,
+  });
   return res.json({ message: `${title} saved and published.` });
 });
 
@@ -1956,6 +2683,13 @@ adminRouter.delete('/policies/:slug', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Invalid policy document slug.' });
   }
   db.prepare(`DELETE FROM cms_documents WHERE slug = ?`).run(slug);
+  logAdminAction(req, {
+    category: 'content',
+    actionType: 'policy_reset',
+    targetType: 'policy',
+    targetId: slug,
+    summary: `Reset policy document "${slug}" to default wording`,
+  });
   return res.json({ message: 'Policy reset to default compliance wording.' });
 });
 

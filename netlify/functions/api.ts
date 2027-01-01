@@ -12,6 +12,7 @@ let lastSyncedDbEtag: string | null = null;
 let cachedServerModule: typeof import('../../server/app.ts') | null = null;
 let cachedDbModule: typeof import('../../server/db.ts') | null = null;
 let cachedMiddlewareModule: typeof import('../../server/middleware.ts') | null = null;
+let cachedJobsModule: typeof import('../../server/jobs.ts') | null = null;
 let cachedHandler: ReturnType<typeof serverless> | null = null;
 const syncedUploadKeys = new Set<string>();
 
@@ -208,16 +209,13 @@ async function restoreUploadsIfNeeded(reqPath: string, method: string): Promise<
   }
 }
 
-async function persistStateToBlobs(reqPath: string, method: string): Promise<void> {
+async function persistStateToBlobs(
+  reqPath: string,
+  method: string,
+  dbChanged: boolean
+): Promise<void> {
   const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
-  const touchesAuthOrRepairGet =
-    method === 'GET' &&
-    (reqPath.includes('/auth/oauth/') ||
-      reqPath.includes('/auth/verify-email') ||
-      reqPath.includes('/admin/sellers') ||
-      reqPath.includes('/admin/bootstrap'));
-
-  if (!isMutating && !touchesAuthOrRepairGet) return;
+  if (!isMutating && !dbChanged) return;
 
   const store = getBlobStore();
   if (!store || !cachedDbModule || !cachedMiddlewareModule) return;
@@ -247,6 +245,9 @@ async function persistStateToBlobs(reqPath: string, method: string): Promise<voi
     }
   }
 
+  // Only re-upload aidomart.db when SQLite rows actually changed
+  if (!dbChanged && !reqPath.includes('/auth/oauth/')) return;
+
   try {
     cachedDbModule.db.pragma('wal_checkpoint(TRUNCATE)');
   } catch {
@@ -256,7 +257,8 @@ async function persistStateToBlobs(reqPath: string, method: string): Promise<voi
   try {
     if (fs.existsSync(cachedDbModule.DB_PATH)) {
       const dbBytes = fs.readFileSync(cachedDbModule.DB_PATH);
-      const writeRes = await store.set(DB_BLOB_KEY, toArrayBuffer(dbBytes));
+      const setOpts = lastSyncedDbEtag ? { onlyIfMatch: lastSyncedDbEtag } : undefined;
+      const writeRes = await store.set(DB_BLOB_KEY, toArrayBuffer(dbBytes), setOpts as any);
       if (writeRes?.etag) {
         lastSyncedDbEtag = writeRes.etag;
       } else {
@@ -268,8 +270,15 @@ async function persistStateToBlobs(reqPath: string, method: string): Promise<voi
         }
       }
     }
-  } catch (err) {
-    console.warn('Could not persist SQLite database to Netlify Blobs:', err);
+  } catch (err: any) {
+    // Optimistic concurrency conflict — invalidate cached etag so the next request re-syncs cleanly
+    const msg = String(err?.message || '');
+    if (msg.includes('412') || msg.toLowerCase().includes('match') || msg.toLowerCase().includes('precondition')) {
+      lastSyncedDbEtag = null;
+      console.warn('Concurrent DB write detected in Netlify Blobs; next request will re-sync.');
+    } else {
+      console.warn('Could not persist SQLite database to Netlify Blobs:', err);
+    }
   }
 }
 
@@ -282,6 +291,7 @@ async function ensureReady() {
     await syncDatabaseFromBlobsIfUpdated();
     cachedDbModule = await import('../../server/db.ts');
     cachedMiddlewareModule = await import('../../server/middleware.ts');
+    cachedJobsModule = await import('../../server/jobs.ts');
     cachedServerModule = await import('../../server/app.ts');
     cachedDbModule.initDatabase();
 
@@ -414,8 +424,15 @@ export default async function handler(req: Request, context: Record<string, any>
   const lambdaResponse = await runSerialized(async () => {
     await ensureReady();
     await restoreUploadsIfNeeded(event.path, event.httpMethod);
+    const changesBefore = cachedDbModule ? cachedDbModule.getDbTotalChanges() : 0;
     const res = await cachedHandler!(event, context);
-    await persistStateToBlobs(event.path, event.httpMethod);
+    const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(event.httpMethod);
+    if (isMutating && cachedJobsModule) {
+      await cachedJobsModule.processDueJobs({ maxJobs: 5, timeBudgetMs: 2500 });
+    }
+    const changesAfter = cachedDbModule ? cachedDbModule.getDbTotalChanges() : 0;
+    const dbChanged = changesAfter > changesBefore;
+    await persistStateToBlobs(event.path, event.httpMethod, dbChanged);
     return res;
   });
 

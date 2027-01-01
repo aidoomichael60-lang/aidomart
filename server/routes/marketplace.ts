@@ -4,6 +4,7 @@ import { db, createNotification, recordActivityLog, SINGLE_ADMIN_EMAIL } from '.
 import {
   createRateLimiter,
   escapeHtml,
+  getClientIp,
   hashToken,
   parsePositiveIntId,
   safeTimingEqual,
@@ -17,8 +18,14 @@ import {
   parseQuantityTiersJson,
 } from '../promoEngine.ts';
 import { isPaystackConfigured, isPaystackTestMode, PLATFORM_FEE_PERCENT } from '../paystack.ts';
-import { getPlatformSetting } from '../middleware.ts';
-import { sendTransactionalEmail } from '../email.ts';
+import { getAppBaseUrl, getPlatformSetting } from '../middleware.ts';
+import {
+  cacheGetJson,
+  cacheGetOrLoad,
+  cacheSetSync,
+  setPublicCacheHeaders,
+} from '../cache.ts';
+import { enqueueJob } from '../jobs.ts';
 import { CMS_POLICY_SLUGS, DEFAULT_POLICIES } from '../cmsDefaults.ts';
 import {
   fetchOsrmDrivingRoute,
@@ -58,6 +65,20 @@ const riderPinLimiter = createRateLimiter({
   maxAttempts: 12,
   prefix: 'rider_pin',
 });
+
+const reviewReportLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 12,
+  prefix: 'review_report',
+});
+
+const VALID_REVIEW_REPORT_REASONS = [
+  'Spam or fake review',
+  'Abusive or offensive language',
+  'Personal or private information',
+  'Misleading or inappropriate content',
+  'Other',
+];
 
 function formatProductRow(row: Record<string, any>) {
   return {
@@ -107,8 +128,8 @@ const PRODUCT_BASE_SELECT = `
          sp.location_city,
          sp.delivery_pickup_notes,
          sp.phone AS seller_phone,
-         (SELECT AVG(r.rating) FROM reviews r WHERE r.product_id = p.id) AS rating_avg,
-         (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id) AS review_count
+         (SELECT AVG(r.rating) FROM reviews r WHERE r.product_id = p.id AND COALESCE(r.is_public_hidden, 0) = 0) AS rating_avg,
+         (SELECT COUNT(*) FROM reviews r WHERE r.product_id = p.id AND COALESCE(r.is_public_hidden, 0) = 0) AS review_count
   FROM products p
   JOIN categories c ON c.id = p.category_id
   JOIN seller_profiles sp ON sp.user_id = p.seller_id
@@ -120,111 +141,132 @@ const PRODUCT_BASE_SELECT = `
     AND u.account_status = 'Active'
 `;
 
-marketplaceRouter.get('/home', (_req: Request, res: Response) => {
-  const categories = db
-    .prepare(
-      `SELECT c.*,
-              (SELECT COUNT(*)
-               FROM products p
-               JOIN seller_profiles sp ON sp.user_id = p.seller_id
-               JOIN users u ON u.id = p.seller_id
-               WHERE p.category_id = c.id
-                 AND p.published = 1
-                 AND p.moderated_reason IS NULL
-                 AND sp.application_status = 'Approved'
-                 AND u.account_status = 'Active') AS productCount
-       FROM categories c
-       WHERE c.active = 1
-       ORDER BY c.id ASC`
-    )
-    .all();
+marketplaceRouter.get('/home', async (req: Request, res: Response) => {
+  const isAnon = !req.authUser;
+  const buildHomePayload = () => {
+    const categories = db
+      .prepare(
+        `SELECT c.*,
+                (SELECT COUNT(*)
+                 FROM products p
+                 JOIN seller_profiles sp ON sp.user_id = p.seller_id
+                 JOIN users u ON u.id = p.seller_id
+                 WHERE p.category_id = c.id
+                   AND p.published = 1
+                   AND p.moderated_reason IS NULL
+                   AND sp.application_status = 'Approved'
+                   AND u.account_status = 'Active') AS productCount
+         FROM categories c
+         WHERE c.active = 1
+         ORDER BY c.id ASC`
+      )
+      .all();
 
-  const featuredProducts = attachActivePromosToProducts(
-    (
-      db.prepare(`${PRODUCT_BASE_SELECT} ORDER BY p.created_at DESC LIMIT 12`).all() as Record<string, any>[]
-    ).map(formatProductRow)
-  );
+    const featuredProducts = attachActivePromosToProducts(
+      (
+        db.prepare(`${PRODUCT_BASE_SELECT} ORDER BY p.created_at DESC LIMIT 12`).all() as Record<string, any>[]
+      ).map(formatProductRow),
+      req.authUser?.id ?? null
+    );
 
-  const approvedSellers = db
-    .prepare(
-      `SELECT sp.id, sp.user_id AS userId, sp.business_name AS businessName,
-              sp.description, sp.categories_json AS categoriesJson,
-              sp.storefront_image AS storefrontImage,
-              sp.verified_badge AS verifiedBadge, sp.location_city AS locationCity,
-              (SELECT COUNT(*) FROM products p WHERE p.seller_id = sp.user_id AND p.published = 1 AND p.moderated_reason IS NULL) AS productCount
-       FROM seller_profiles sp
-       JOIN users u ON u.id = sp.user_id
-       WHERE sp.application_status = 'Approved' AND u.account_status = 'Active'
-       ORDER BY sp.verified_badge DESC, sp.updated_at DESC, sp.created_at DESC
-       LIMIT 12`
-    )
-    .all()
-    .map((s: any) => ({
-      id: s.id,
-      userId: s.userId,
-      businessName: s.businessName,
-      description: s.description,
-      categories: JSON.parse(s.categoriesJson || '[]'),
-      storefrontImage: s.storefrontImage,
-      verifiedBadge: Boolean(s.verifiedBadge),
-      locationCity: s.locationCity,
-      productCount: Number(s.productCount || 0),
+    const approvedSellers = db
+      .prepare(
+        `SELECT sp.id, sp.user_id AS userId, sp.business_name AS businessName,
+                sp.description, sp.categories_json AS categoriesJson,
+                sp.storefront_image AS storefrontImage,
+                sp.verified_badge AS verifiedBadge, sp.location_city AS locationCity,
+                (SELECT COUNT(*) FROM products p WHERE p.seller_id = sp.user_id AND p.published = 1 AND p.moderated_reason IS NULL) AS productCount
+         FROM seller_profiles sp
+         JOIN users u ON u.id = sp.user_id
+         WHERE sp.application_status = 'Approved' AND u.account_status = 'Active'
+         ORDER BY sp.verified_badge DESC, sp.updated_at DESC, sp.created_at DESC
+         LIMIT 12`
+      )
+      .all()
+      .map((s: any) => ({
+        id: s.id,
+        userId: s.userId,
+        businessName: s.businessName,
+        description: s.description,
+        categories: JSON.parse(s.categoriesJson || '[]'),
+        storefrontImage: s.storefrontImage,
+        verifiedBadge: Boolean(s.verifiedBadge),
+        locationCity: s.locationCity,
+        productCount: Number(s.productCount || 0),
+      }));
+
+    const rawPromotions = db
+      .prepare(
+        `SELECT pr.*, sp.business_name AS sellerBusinessName, p.title AS productTitle, p.price AS productPrice
+         FROM seller_promotions pr
+         JOIN seller_profiles sp ON sp.user_id = pr.seller_id
+         LEFT JOIN products p ON p.id = pr.product_id
+         WHERE pr.status = 'Published'
+           AND sp.application_status = 'Approved'
+           AND (pr.expires_at IS NULL OR pr.expires_at > datetime('now'))
+         ORDER BY pr.created_at DESC
+         LIMIT 6`
+      )
+      .all() as Record<string, any>[];
+
+    const promoEnriched = attachActivePromosToProducts(
+      rawPromotions.map((pr) => ({
+        id: Number(pr.product_id || 0),
+        sellerId: Number(pr.seller_id),
+        price: Number(pr.productPrice || 100),
+        _rawPromo: pr,
+      })),
+      req.authUser?.id ?? null
+    );
+
+    const promotions = promoEnriched.map((item) => ({
+      ...item._rawPromo,
+      discountPercent: item.activePromo?.discountPercent ?? null,
+      promoCode: null,
+      isAutomaticPromo: Boolean(item.activePromo?.isAutomatic),
     }));
 
-  const rawPromotions = db
-    .prepare(
-      `SELECT pr.*, sp.business_name AS sellerBusinessName, p.title AS productTitle, p.price AS productPrice
-       FROM seller_promotions pr
-       JOIN seller_profiles sp ON sp.user_id = pr.seller_id
-       LEFT JOIN products p ON p.id = pr.product_id
-       WHERE pr.status = 'Published'
-         AND sp.application_status = 'Approved'
-         AND (pr.expires_at IS NULL OR pr.expires_at > datetime('now'))
-       ORDER BY pr.created_at DESC
-       LIMIT 6`
-    )
-    .all() as Record<string, any>[];
+    return {
+      categories,
+      featuredProducts,
+      approvedSellers,
+      promotions,
+    };
+  };
 
-  const promoEnriched = attachActivePromosToProducts(
-    rawPromotions.map((pr) => ({
-      id: Number(pr.product_id || 0),
-      sellerId: Number(pr.seller_id),
-      price: Number(pr.productPrice || 100),
-      _rawPromo: pr,
-    }))
-  );
-
-  const promotions = promoEnriched.map((item) => ({
-    ...item._rawPromo,
-    discountPercent: item.activePromo?.discountPercent ?? null,
-    promoCode: item.activePromo?.code ?? null,
-  }));
-
-  return res.json({
-    categories,
-    featuredProducts,
-    approvedSellers,
-    promotions,
-  });
+  const cacheKey = 'marketplace:home:anon';
+  if (isAnon) {
+    const { data, hit } = await cacheGetOrLoad(cacheKey, 30, buildHomePayload);
+    setPublicCacheHeaders(res, 30, 120);
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+    return res.json(data);
+  }
+  return res.json(buildHomePayload());
 });
 
-marketplaceRouter.get('/categories', (_req: Request, res: Response) => {
-  const categories = db
-    .prepare(
-      `SELECT c.*,
-              (SELECT COUNT(*)
-               FROM products p
-               JOIN seller_profiles sp ON sp.user_id = p.seller_id
-               WHERE p.category_id = c.id
-                 AND p.published = 1
-                 AND p.moderated_reason IS NULL
-                 AND sp.application_status = 'Approved') AS productCount
-       FROM categories c
-       WHERE c.active = 1
-       ORDER BY c.id ASC`
-    )
-    .all();
-  return res.json({ categories });
+marketplaceRouter.get('/categories', async (_req: Request, res: Response) => {
+  const cacheKey = 'marketplace:categories';
+  const { data, hit } = await cacheGetOrLoad(cacheKey, 60, () => {
+    const categories = db
+      .prepare(
+        `SELECT c.*,
+                (SELECT COUNT(*)
+                 FROM products p
+                 JOIN seller_profiles sp ON sp.user_id = p.seller_id
+                 WHERE p.category_id = c.id
+                   AND p.published = 1
+                   AND p.moderated_reason IS NULL
+                   AND sp.application_status = 'Approved') AS productCount
+         FROM categories c
+         WHERE c.active = 1
+         ORDER BY c.id ASC`
+      )
+      .all();
+    return { categories };
+  });
+  setPublicCacheHeaders(res, 60, 180);
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+  return res.json(data);
 });
 
 const SEARCH_STOP_WORDS = new Set([
@@ -474,13 +516,27 @@ function findRelevantAlternatives(
   };
 }
 
-marketplaceRouter.get('/products', (req: Request, res: Response) => {
+marketplaceRouter.get('/products', async (req: Request, res: Response) => {
   const q = sanitizeText(req.query.q, 120);
   const category = sanitizeText(req.query.category, 80);
   const sellerId = req.query.sellerId ? Number(req.query.sellerId) : null;
   const sort = sanitizeText(req.query.sort, 30);
-  const rawLimit = req.query.limit ? Number(req.query.limit) : 0;
-  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 60) : 0;
+  const rawLimit = req.query.limit ? Number(req.query.limit) : 48;
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 60) : 48;
+  const rawPage = req.query.page ? Number(req.query.page) : 1;
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(Math.floor(rawPage), 500) : 1;
+  const offset = (page - 1) * limit;
+
+  const isAnon = !req.authUser;
+  const cacheKey = `marketplace:products:${category || 'all'}:${sellerId || 'all'}:${sort || 'new'}:${limit}:${page}:${q.toLowerCase()}`;
+  if (isAnon) {
+    const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+    if (cached) {
+      setPublicCacheHeaders(res, 15, 45);
+      res.setHeader('X-Cache', 'HIT');
+      return res.json(cached);
+    }
+  }
 
   const params: any[] = [];
   let sql = `${PRODUCT_BASE_SELECT}`;
@@ -515,25 +571,41 @@ marketplaceRouter.get('/products', (req: Request, res: Response) => {
     sql += ` ORDER BY p.created_at DESC`;
   }
 
-  if (limit > 0) {
-    sql += ` LIMIT ?`;
-    params.push(limit);
-  }
+  // Fetch limit + 1 rows so we know if another page exists without a slow COUNT(*) scan on every request
+  sql += ` LIMIT ? OFFSET ?`;
+  params.push(limit + 1, offset);
 
-  const rows = db.prepare(sql).all(...params) as Record<string, any>[];
-  const products = attachActivePromosToProducts(rows.map(formatProductRow));
+  const fetchedRows = db.prepare(sql).all(...params) as Record<string, any>[];
+  const hasMore = fetchedRows.length > limit;
+  const rows = hasMore ? fetchedRows.slice(0, limit) : fetchedRows;
+  const products = attachActivePromosToProducts(rows.map(formatProductRow), req.authUser?.id ?? null);
 
-  if (q && products.length === 0) {
-    const altLimit = limit > 0 ? Math.min(limit, 8) : 8;
+  if (q && page === 1 && products.length === 0) {
+    const altLimit = Math.min(limit, 8);
     const { suggestions, suggestionBasis } = findRelevantAlternatives(q, category, sellerId, altLimit);
-    return res.json({
+    const emptyPayload = {
       products,
-      suggestions: attachActivePromosToProducts(suggestions),
+      page,
+      limit,
+      hasMore: false,
+      suggestions: attachActivePromosToProducts(suggestions, req.authUser?.id ?? null),
       suggestionBasis,
-    });
+    };
+    if (isAnon) {
+      cacheSetSync(cacheKey, emptyPayload, 15);
+      setPublicCacheHeaders(res, 15, 45);
+      res.setHeader('X-Cache', 'MISS');
+    }
+    return res.json(emptyPayload);
   }
 
-  return res.json({ products, suggestions: [], suggestionBasis: null });
+  const payload = { products, page, limit, hasMore, suggestions: [], suggestionBasis: null };
+  if (isAnon) {
+    cacheSetSync(cacheKey, payload, 15);
+    setPublicCacheHeaders(res, 15, 45);
+    res.setHeader('X-Cache', 'MISS');
+  }
+  return res.json(payload);
 });
 
 marketplaceRouter.post('/cart-check', (req: Request, res: Response) => {
@@ -633,7 +705,8 @@ marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
        JOIN users u ON u.id = r.buyer_id
        WHERE r.product_id = ?
          AND COALESCE(r.is_public_hidden, 0) = 0
-       ORDER BY r.created_at DESC`
+       ORDER BY r.created_at DESC
+       LIMIT 100`
     )
     .all(id);
 
@@ -656,7 +729,7 @@ marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
     eligibleOrderId = eligible?.id ?? null;
   }
 
-  const [enrichedProduct] = attachActivePromosToProducts([formatProductRow(row)]);
+  const [enrichedProduct] = attachActivePromosToProducts([formatProductRow(row)], req.authUser?.id ?? null);
 
   return res.json({
     product: enrichedProduct,
@@ -665,9 +738,16 @@ marketplaceRouter.get('/products/:id', (req: Request, res: Response) => {
   });
 });
 
-marketplaceRouter.get('/sellers', (req: Request, res: Response) => {
+marketplaceRouter.get('/sellers', async (req: Request, res: Response) => {
   const q = sanitizeText(req.query.q, 120);
   const categoryFilter = sanitizeText(req.query.category, 80);
+  const cacheKey = `marketplace:sellers:${categoryFilter.toLowerCase() || 'all'}:${q.toLowerCase()}`;
+  const cached = await cacheGetJson<{ sellers: any[] }>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 30, 60);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
+  }
 
   let sql = `
     SELECT sp.id, sp.user_id AS userId, sp.business_name AS businessName,
@@ -736,7 +816,11 @@ marketplaceRouter.get('/sellers', (req: Request, res: Response) => {
     };
   });
 
-  return res.json({ sellers });
+  const payload = { sellers };
+  cacheSetSync(cacheKey, payload, 30);
+  setPublicCacheHeaders(res, 30, 60);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(payload);
 });
 
 marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) => {
@@ -768,7 +852,8 @@ marketplaceRouter.get('/sellers/:sellerUserId', (req: Request, res: Response) =>
         string,
         any
       >[]
-    ).map(formatProductRow)
+    ).map(formatProductRow),
+    req.authUser?.id ?? null
   );
 
   const orderStats = db
@@ -1122,12 +1207,16 @@ function lookupActiveRiderTrip(rawToken: unknown) {
               sp.phone AS seller_phone
        FROM orders o
        JOIN seller_profiles sp ON sp.user_id = o.seller_id
-       WHERE o.rider_token_hash = ? AND o.rider_token_hash != ''`
+       WHERE o.rider_token_hash = ?
+         AND o.rider_token_hash != ''
+         AND o.order_status NOT IN ('Completed', 'Cancelled')`
     )
     .get(tokenHash) as Record<string, any> | undefined;
 }
 
 marketplaceRouter.get('/rider-trip', liveTrackLimiter, (req: Request, res: Response) => {
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   const order = lookupActiveRiderTrip(req.query.token);
   if (!order) {
     return res.status(404).json({
@@ -1514,26 +1603,56 @@ function buildPublicSiteInfo() {
   };
 }
 
-marketplaceRouter.get('/site-info', (_req: Request, res: Response) => {
-  return res.json(buildPublicSiteInfo());
+marketplaceRouter.get('/site-info', async (_req: Request, res: Response) => {
+  const cacheKey = 'marketplace:site-info';
+  const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 60, 120);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
+  }
+  const payload = buildPublicSiteInfo();
+  cacheSetSync(cacheKey, payload, 60);
+  setPublicCacheHeaders(res, 60, 120);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(payload);
 });
 
-marketplaceRouter.get('/faqs', (req: Request, res: Response) => {
+marketplaceRouter.get('/faqs', async (req: Request, res: Response) => {
   const category = sanitizeText(req.query.category, 20).toLowerCase();
+  const safeCat = category && ['buyer', 'seller', 'payment'].includes(category) ? category : 'all';
+  const cacheKey = `marketplace:faqs:${safeCat}`;
+  const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 60, 120);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
+  }
   let sql = `SELECT id, category, question, answer, sort_order AS sortOrder, updated_at AS updatedAt
              FROM faq_entries
              WHERE is_published = 1`;
   const params: any[] = [];
-  if (category && ['buyer', 'seller', 'payment'].includes(category)) {
+  if (safeCat !== 'all') {
     sql += ` AND category = ?`;
-    params.push(category);
+    params.push(safeCat);
   }
   sql += ` ORDER BY sort_order ASC, id ASC`;
   const faqs = db.prepare(sql).all(...params);
-  return res.json({ faqs, commissionPercent: PLATFORM_FEE_PERCENT });
+  const payload = { faqs, commissionPercent: PLATFORM_FEE_PERCENT };
+  cacheSetSync(cacheKey, payload, 60);
+  setPublicCacheHeaders(res, 60, 120);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(payload);
 });
 
-marketplaceRouter.get('/feedback', (_req: Request, res: Response) => {
+marketplaceRouter.get('/feedback', async (_req: Request, res: Response) => {
+  const cacheKey = 'marketplace:feedback';
+  const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 30, 60);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
+  }
   const rows = db
     .prepare(
       `SELECT r.id, r.product_id AS productId, r.rating, r.comment,
@@ -1596,17 +1715,99 @@ marketplaceRouter.get('/feedback', (_req: Request, res: Response) => {
     };
   });
 
-  return res.json({
+  const feedbackPayload = {
     totalReviews: Number(agg?.totalReviews || 0),
     averageRating:
       agg?.avgRating !== null && agg?.avgRating !== undefined
         ? Number(Number(agg.avgRating).toFixed(1))
         : null,
     reviews,
+  };
+  cacheSetSync('marketplace:feedback', feedbackPayload, 30);
+  setPublicCacheHeaders(res, 30, 60);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(feedbackPayload);
+});
+
+marketplaceRouter.post('/reviews/:id/report', reviewReportLimiter, (req: Request, res: Response) => {
+  const reviewId = parsePositiveIntId(req.params.id);
+  if (!reviewId) {
+    return res.status(400).json({ error: 'Invalid review ID.' });
+  }
+
+  const rawReason = sanitizeText(req.body?.reason, 100);
+  const reason = VALID_REVIEW_REPORT_REASONS.includes(rawReason) ? rawReason : 'Misleading or inappropriate content';
+  const details = sanitizeText(req.body?.details, 500);
+
+  const reviewRow = db
+    .prepare(
+      `SELECT r.id, r.product_id, p.title AS product_title
+       FROM reviews r
+       JOIN products p ON p.id = r.product_id
+       WHERE r.id = ? AND COALESCE(r.is_public_hidden, 0) = 0`
+    )
+    .get(reviewId) as { id: number; product_id: number; product_title: string } | undefined;
+  if (!reviewRow) {
+    return res.status(404).json({ error: 'Review not found or already removed.' });
+  }
+
+  const reporterIp = getClientIp(req);
+  const reporterKey = req.authUser
+    ? `u:${req.authUser.id}`
+    : `ip:${hashToken(reporterIp).slice(0, 24)}`;
+
+  try {
+    db.prepare(
+      `INSERT INTO review_reports (review_id, reporter_user_id, reporter_key, reason, details)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(reviewId, req.authUser?.id ?? null, reporterKey, reason, details);
+  } catch (err: any) {
+    if (String(err?.message || '').includes('UNIQUE')) {
+      return res.json({
+        reported: true,
+        alreadyReported: true,
+        message: 'You have already reported this review. Our moderation team is reviewing it.',
+      });
+    }
+    return res.status(500).json({ error: 'Could not submit report right now. Please try again.' });
+  }
+
+  const admins = db
+    .prepare(`SELECT id FROM users WHERE role = 'admin' AND account_status = 'Active'`)
+    .all() as Array<{ id: number }>;
+  for (const admin of admins) {
+    createNotification({
+      userId: admin.id,
+      title: `Review Reported (#${reviewId})`,
+      message: `A customer flagged a review on "${reviewRow.product_title}" for: ${reason}.`,
+      link: '/myaidoo?tab=content',
+      type: 'system',
+    });
+  }
+
+  recordActivityLog({
+    actorUserId: req.authUser?.id ?? null,
+    actorEmail: req.authUser?.email ?? 'guest',
+    actorRole: req.authUser?.role ?? 'guest',
+    eventType: 'review_reported',
+    summary: `Reported review #${reviewId} (${reason})`,
+    details: details || reviewRow.product_title,
+  });
+
+  return res.status(201).json({
+    reported: true,
+    message: 'Thank you. This review has been flagged for our moderation team.',
   });
 });
 
-marketplaceRouter.get('/policies', (_req: Request, res: Response) => {
+marketplaceRouter.get('/policies', async (_req: Request, res: Response) => {
+  const cacheKey = 'marketplace:policies:list';
+  const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 120, 300);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
+  }
   const customRows = db
     .prepare(`SELECT slug, title, subtitle, updated_at AS updatedAt FROM cms_documents`)
     .all() as Array<{ slug: string; title: string; subtitle: string; updatedAt: string }>;
@@ -1624,14 +1825,25 @@ marketplaceRouter.get('/policies', (_req: Request, res: Response) => {
     };
   });
 
-  return res.json({ policies });
+  const payload = { policies };
+  cacheSetSync(cacheKey, payload, 120);
+  setPublicCacheHeaders(res, 120, 300);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(payload);
 });
 
-marketplaceRouter.get('/policies/:slug', (req: Request, res: Response) => {
+marketplaceRouter.get('/policies/:slug', async (req: Request, res: Response) => {
   const slug = sanitizeText(req.params.slug, 40).toLowerCase();
   const def = DEFAULT_POLICIES[slug];
   if (!def) {
     return res.status(404).json({ error: 'Requested policy document was not found.' });
+  }
+  const cacheKey = `marketplace:policies:${slug}`;
+  const cached = await cacheGetJson<Record<string, any>>(cacheKey);
+  if (cached) {
+    setPublicCacheHeaders(res, 120, 300);
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(cached);
   }
 
   const custom = db
@@ -1658,12 +1870,16 @@ marketplaceRouter.get('/policies/:slug', (req: Request, res: Response) => {
     }
   }
 
-  return res.json({
+  const defaultPayload = {
     policy: {
       ...def,
       isCustomized: false,
     },
-  });
+  };
+  cacheSetSync(cacheKey, defaultPayload, 120);
+  setPublicCacheHeaders(res, 120, 300);
+  res.setHeader('X-Cache', 'MISS');
+  return res.json(defaultPayload);
 });
 
 marketplaceRouter.post('/contact', contactFormLimiter, async (req: Request, res: Response) => {
@@ -1726,24 +1942,28 @@ marketplaceRouter.post('/contact', contactFormLimiter, async (req: Request, res:
   });
 
   const supportEmail = getPlatformSetting('support_email', SINGLE_ADMIN_EMAIL) || SINGLE_ADMIN_EMAIL;
-  await sendTransactionalEmail({
-    toEmail: supportEmail,
-    toName: getPlatformSetting('support_contact_name', 'Michael Aidoo') || 'AIDOOMART Support',
-    subject: `AIDOOMART Contact Form #${submissionId}: ${subject}`,
-    eventType: 'contact_form_admin_alert',
-    headline: `New Support Message: ${subject}`,
-    bodyHtml: `
-      <p>A visitor submitted a message through the AIDOOMART Contact Us page:</p>
-      <p><strong>Reference:</strong> #${submissionId}<br/>
-         <strong>From:</strong> ${escapeHtml(name)}<br/>
-         <strong>Email:</strong> ${escapeHtml(email)}<br/>
-         <strong>Phone:</strong> ${escapeHtml(phone || 'Not provided')}</p>
-      <p><strong>Message:</strong></p>
-      <p style="white-space:pre-line;background:#F8FAFC;padding:12px;border-radius:8px;border:1px solid #E2E8F0;">${escapeHtml(message)}</p>
-    `,
-    ctaLabel: 'Review in Admin Dashboard',
-    ctaUrl: `${req.protocol}://${req.get('host') || 'shopaidoomart.netlify.app'}/myaidoo?tab=content`,
-  }).catch(() => {});
+  enqueueJob({
+    type: 'send_email',
+    dedupKey: `contact_form_admin_${submissionId}`,
+    payload: {
+      toEmail: supportEmail,
+      toName: getPlatformSetting('support_contact_name', 'Michael Aidoo') || 'AIDOOMART Support',
+      subject: `AIDOOMART Contact Form #${submissionId}: ${subject}`,
+      eventType: 'contact_form_admin_alert',
+      headline: `New Support Message: ${subject}`,
+      bodyHtml: `
+        <p>A visitor submitted a message through the AIDOOMART Contact Us page:</p>
+        <p><strong>Reference:</strong> #${submissionId}<br/>
+           <strong>From:</strong> ${escapeHtml(name)}<br/>
+           <strong>Email:</strong> ${escapeHtml(email)}<br/>
+           <strong>Phone:</strong> ${escapeHtml(phone || 'Not provided')}</p>
+        <p><strong>Message:</strong></p>
+        <p style="white-space:pre-line;background:#F8FAFC;padding:12px;border-radius:8px;border:1px solid #E2E8F0;">${escapeHtml(message)}</p>
+      `,
+      ctaLabel: 'Review in Admin Dashboard',
+      ctaUrl: `${getAppBaseUrl(req)}/myaidoo?tab=content`,
+    },
+  });
 
   return res.status(201).json({
     ok: true,

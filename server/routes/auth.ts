@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { Request, Response, CookieOptions } from 'express';
-import { db, SINGLE_ADMIN_EMAIL, createNotification, recordActivityLog } from '../db.ts';
+import { db, SINGLE_ADMIN_EMAIL, createNotification, recordActivityLog, recordAdminOversightLog } from '../db.ts';
 import {
   createRateLimiter,
   escapeHtml,
@@ -19,6 +19,8 @@ import {
 } from '../security.ts';
 import { sendAdminAlertEmail, sendTransactionalEmail } from '../email.ts';
 import { getAppBaseUrl, getPlatformSetting, requireAuth } from '../middleware.ts';
+import { invalidateMarketplaceCache } from '../cache.ts';
+import { enqueueJob } from '../jobs.ts';
 import { SELLER_AGREEMENT_VERSION } from '../paystack.ts';
 
 export const authRouter = Router();
@@ -723,6 +725,93 @@ function normalizePhoneCandidates(raw: string): string[] {
   return Array.from(set);
 }
 
+const LOCKOUT_MINUTES_SCHEDULE = [15, 30, 60, 120];
+const INITIAL_LOCKOUT_THRESHOLD = 5;
+const REPEAT_LOCKOUT_THRESHOLD = 3;
+
+function getRemainingLockSeconds(lockedUntil: string | null | undefined): number {
+  if (!lockedUntil) return 0;
+  const ms = Date.parse(lockedUntil);
+  if (!Number.isFinite(ms)) return 0;
+  return Math.max(0, Math.ceil((ms - Date.now()) / 1000));
+}
+
+function respondAccountLocked(res: Response, remainingSec: number) {
+  const mins = Math.max(1, Math.ceil(remainingSec / 60));
+  res.setHeader('Retry-After', String(remainingSec));
+  return res.status(429).json({
+    error: `Too many failed sign-in attempts. For your security, this account is temporarily locked. Try again in ${mins} minute${mins === 1 ? '' : 's'} or reset your password.`,
+    locked: true,
+    retryAfterSeconds: remainingSec,
+  });
+}
+
+function recordFailedLoginAttempt(
+  req: Request,
+  userRow: {
+    id: number;
+    email: string;
+    full_name: string;
+    role: 'buyer' | 'seller' | 'admin';
+    failed_login_attempts?: number;
+    login_lock_level?: number;
+  }
+): number {
+  const currentFails = Number(userRow.failed_login_attempts || 0) + 1;
+  const currentLevel = Number(userRow.login_lock_level || 0);
+  const threshold = currentLevel > 0 ? REPEAT_LOCKOUT_THRESHOLD : INITIAL_LOCKOUT_THRESHOLD;
+
+  if (currentFails >= threshold) {
+    const nextLevel = currentLevel + 1;
+    const scheduleIndex = Math.min(nextLevel - 1, LOCKOUT_MINUTES_SCHEDULE.length - 1);
+    const lockMinutes = LOCKOUT_MINUTES_SCHEDULE[scheduleIndex];
+    const lockedUntil = new Date(Date.now() + lockMinutes * 60 * 1000).toISOString();
+
+    db.prepare(
+      `UPDATE users
+       SET failed_login_attempts = 0,
+           login_locked_until = ?,
+           login_lock_level = ?
+       WHERE id = ?`
+    ).run(lockedUntil, nextLevel, userRow.id);
+
+    recordActivityLog({
+      actorUserId: userRow.id,
+      actorEmail: userRow.email,
+      actorRole: userRow.role,
+      eventType: 'account_locked',
+      summary: `Temporary ${lockMinutes}-minute login lockout triggered after ${threshold} failed password attempts`,
+      details: `Lock level ${nextLevel}`,
+    });
+
+    const hourBucket = Math.floor(Date.now() / (60 * 60 * 1000));
+    enqueueJob({
+      type: 'send_email',
+      dedupKey: `account_locked_${userRow.id}_${nextLevel}_${hourBucket}`,
+      payload: {
+        toEmail: userRow.email,
+        toName: userRow.full_name,
+        subject: 'AIDOOMART Security Alert — Account temporarily locked',
+        eventType: 'account_locked',
+        headline: 'Temporary Sign-In Lock Applied',
+        bodyHtml: `
+          <p>Hello ${escapeHtml(userRow.full_name)},</p>
+          <p>We detected <strong>${threshold} consecutive incorrect password attempts</strong> on your AIDOOMART account and temporarily locked sign-ins for <strong>${lockMinutes} minutes</strong> to protect it.</p>
+          <p>If this was you, wait ${lockMinutes} minutes and try again—or reset your password right away to unlock your account immediately.</p>
+          <p>If this was not you, we strongly recommend resetting your password now.</p>
+        `,
+        ctaLabel: 'Reset Password',
+        ctaUrl: `${getAppBaseUrl(req)}/reset-password`,
+      },
+    });
+
+    return lockMinutes * 60;
+  }
+
+  db.prepare(`UPDATE users SET failed_login_attempts = ? WHERE id = ?`).run(currentFails, userRow.id);
+  return 0;
+}
+
 authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
   const email = sanitizeText(req.body?.email, 160).toLowerCase();
   const phoneInput = sanitizeText(req.body?.phone, 40);
@@ -744,6 +833,9 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
     login_2fa_enabled: number;
     sound_enabled: number;
     account_status: 'Active' | 'Restricted' | 'Suspended';
+    failed_login_attempts: number;
+    login_locked_until: string | null;
+    login_lock_level: number;
   };
 
   let user: LoginUserRow | undefined;
@@ -752,13 +844,25 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
     const candidate = db
       .prepare(
         `SELECT id, email, password_hash, full_name, phone, role, is_main_admin, email_verified,
-                login_2fa_enabled, sound_enabled, account_status
+                login_2fa_enabled, sound_enabled, account_status,
+                failed_login_attempts, login_locked_until, login_lock_level
          FROM users WHERE email = ?`
       )
       .get(email) as LoginUserRow | undefined;
 
-    if (candidate && verifyPassword(password, candidate.password_hash)) {
-      user = candidate;
+    if (candidate) {
+      const remainingSec = getRemainingLockSeconds(candidate.login_locked_until);
+      if (remainingSec > 0) {
+        return respondAccountLocked(res, remainingSec);
+      }
+      if (verifyPassword(password, candidate.password_hash)) {
+        user = candidate;
+      } else {
+        const lockedForSec = recordFailedLoginAttempt(req, candidate);
+        if (lockedForSec > 0) {
+          return respondAccountLocked(res, lockedForSec);
+        }
+      }
     }
   } else if (phoneInput) {
     const candidates = normalizePhoneCandidates(phoneInput);
@@ -767,19 +871,44 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
       const rows = db
         .prepare(
           `SELECT id, email, password_hash, full_name, phone, role, is_main_admin, email_verified,
-                  login_2fa_enabled, sound_enabled, account_status
+                  login_2fa_enabled, sound_enabled, account_status,
+                  failed_login_attempts, login_locked_until, login_lock_level
            FROM users
            WHERE phone IS NOT NULL
              AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') IN (${placeholders})`
         )
         .all(...candidates) as LoginUserRow[];
 
-      user = rows.find((row) => verifyPassword(password, row.password_hash));
+      const lockedRow = rows.find((row) => getRemainingLockSeconds(row.login_locked_until) > 0);
+      if (lockedRow && rows.length === 1) {
+        return respondAccountLocked(res, getRemainingLockSeconds(lockedRow.login_locked_until));
+      }
+
+      const unlockedRows = rows.filter((row) => getRemainingLockSeconds(row.login_locked_until) === 0);
+      user = unlockedRows.find((row) => verifyPassword(password, row.password_hash));
+
+      if (!user && unlockedRows.length === 1) {
+        const lockedForSec = recordFailedLoginAttempt(req, unlockedRows[0]);
+        if (lockedForSec > 0) {
+          return respondAccountLocked(res, lockedForSec);
+        }
+      }
     }
   }
 
   if (!user) {
     return res.status(401).json({ error: 'Invalid login credentials.' });
+  }
+
+  // Successful password verification resets any prior failed-attempt counter or expired lock level
+  if (user.failed_login_attempts > 0 || user.login_lock_level > 0 || user.login_locked_until) {
+    db.prepare(
+      `UPDATE users
+       SET failed_login_attempts = 0,
+           login_locked_until = NULL,
+           login_lock_level = 0
+       WHERE id = ?`
+    ).run(user.id);
   }
 
   if (user.account_status === 'Suspended') {
@@ -851,6 +980,23 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
     summary: `${user.role.toUpperCase()} signed in: ${user.full_name}`,
     details: user.email,
   });
+
+  if (user.role === 'admin') {
+    const isMain = Boolean(user.is_main_admin) || user.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL;
+    recordAdminOversightLog({
+      actorUserId: user.id,
+      actorName: user.full_name,
+      actorEmail: user.email,
+      actorIsMainAdmin: isMain,
+      category: 'login',
+      actionType: 'admin_login',
+      targetType: 'session',
+      targetId: user.id,
+      summary: `Signed in to admin portal`,
+      details: String(req.headers['user-agent'] || '').slice(0, 200),
+      ipAddress: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(),
+    });
+  }
 
   let sellerProfile = null;
   if (user.role === 'seller') {
@@ -951,6 +1097,23 @@ authRouter.post('/verify-login-code', verifyLimiter, async (req: Request, res: R
   db.prepare(`UPDATE verification_tokens SET used_at = datetime('now') WHERE id = ?`).run(tokenRow.id);
   const { csrfToken, sessionCreatedAt } = createSessionAndSetCookie(req, res, user.id);
   await recordLoginDeviceAndNotify(req, res, user);
+
+  if (user.role === 'admin') {
+    const isMain = Boolean(user.is_main_admin) || user.email.trim().toLowerCase() === SINGLE_ADMIN_EMAIL;
+    recordAdminOversightLog({
+      actorUserId: user.id,
+      actorName: user.full_name,
+      actorEmail: user.email,
+      actorIsMainAdmin: isMain,
+      category: 'login',
+      actionType: 'admin_login_otp',
+      targetType: 'session',
+      targetId: user.id,
+      summary: `Signed in to admin portal (email code verified)`,
+      details: String(req.headers['user-agent'] || '').slice(0, 200),
+      ipAddress: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(),
+    });
+  }
 
   let sellerProfile = null;
   if (user.role === 'seller') {
@@ -1166,7 +1329,14 @@ authRouter.post('/reset-password', authLimiter, (req: Request, res: Response) =>
       `UPDATE verification_tokens SET used_at = datetime('now')
        WHERE user_id = ? AND purpose IN ('login_otp', 'password_reset') AND used_at IS NULL`
     ).run(user.id);
-    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, user.id);
+    db.prepare(
+      `UPDATE users
+       SET password_hash = ?,
+           failed_login_attempts = 0,
+           login_locked_until = NULL,
+           login_lock_level = 0
+       WHERE id = ?`
+    ).run(newHash, user.id);
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(user.id);
   })();
 
@@ -1201,6 +1371,138 @@ authRouter.patch('/preferences', requireAuth, (req: Request, res: Response) => {
   });
 });
 
+// Self-service in-app account deletion (Apple App Store 5.1.1(v) & Google Play Data Deletion policy)
+authRouter.post('/delete-account', requireAuth, (req: Request, res: Response) => {
+  const user = req.authUser!;
+
+  if (user.role === 'admin' || user.isMainAdmin) {
+    return res.status(403).json({
+      error: 'Administrator accounts cannot be self-deleted from inside the dashboard. Contact the platform owner.',
+    });
+  }
+
+  const confirmText = String(req.body?.confirmText || '').trim().toUpperCase();
+  if (confirmText !== 'DELETE') {
+    return res.status(400).json({
+      error: 'Please type DELETE to permanently confirm account deletion.',
+    });
+  }
+
+  // Block deletion if user has active orders mid-fulfillment or unresolved disputes
+  const activeOrders = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM orders
+       WHERE (buyer_id = ? OR seller_id = ?)
+         AND order_status NOT IN ('Completed', 'Cancelled')`
+    )
+    .get(user.id, user.id) as { cnt: number };
+  if (activeOrders.cnt > 0) {
+    return res.status(409).json({
+      error: `You have ${activeOrders.cnt} active order${activeOrders.cnt === 1 ? '' : 's'} still in progress. Please complete or cancel all open orders before deleting your account.`,
+    });
+  }
+
+  const previousEmail = user.email;
+  const previousName = user.fullName;
+  const anonymizedEmail = `deleted-${user.id}-${generateRandomToken(6).toLowerCase()}@deleted.local`;
+  const scrambledPasswordHash = hashPassword(generateRandomToken(32));
+
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE users
+       SET email = ?,
+           full_name = 'Deleted Account',
+           phone = NULL,
+           password_hash = ?,
+           email_verified = 0,
+           login_2fa_enabled = 0,
+           sound_enabled = 0,
+           account_status = 'Suspended'
+       WHERE id = ?`
+    ).run(anonymizedEmail, scrambledPasswordHash, user.id);
+
+    if (user.role === 'seller') {
+      db.prepare(
+        `UPDATE products SET published = 0, updated_at = datetime('now') WHERE seller_id = ?`
+      ).run(user.id);
+
+      db.prepare(
+        `UPDATE seller_profiles
+         SET legal_name = 'Deleted Seller',
+             business_name = 'Closed Storefront',
+             email = ?,
+             phone = '',
+             description = '',
+             physical_address = '',
+             location_city = '',
+             momo_enabled = 0,
+             momo_account_name = '',
+             momo_number = '',
+             bank_enabled = 0,
+             bank_account_name = '',
+             bank_account_number = '',
+             paystack_subaccount_code = '',
+             paystack_settlement_account_number = '',
+             paystack_account_name = '',
+             paystack_verified = 0,
+             ghana_card_number = '',
+             ghana_post_gps = '',
+             verified_badge = 0,
+             application_status = 'Suspended',
+             updated_at = datetime('now')
+         WHERE user_id = ?`
+      ).run(anonymizedEmail, user.id);
+    }
+
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(user.id);
+    db.prepare(`DELETE FROM known_devices WHERE user_id = ?`).run(user.id);
+    db.prepare(`DELETE FROM verification_tokens WHERE user_id = ?`).run(user.id);
+    db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(user.id);
+    db.prepare(`DELETE FROM wishlist_items WHERE buyer_id = ?`).run(user.id);
+  })();
+
+  recordActivityLog({
+    actorUserId: user.id,
+    actorEmail: anonymizedEmail,
+    actorRole: user.role,
+    eventType: 'account_deleted',
+    summary: `Self-service account deletion completed for ${user.role} account #${user.id}`,
+    details: 'Personal profile details anonymized and active sessions revoked.',
+  });
+
+  if (previousEmail && !previousEmail.endsWith('@deleted.local')) {
+    enqueueJob({
+      type: 'send_email',
+      dedupKey: `account_deleted_${user.id}`,
+      payload: {
+        toEmail: previousEmail,
+        toName: previousName || 'AIDOOMART User',
+        subject: 'Your AIDOOMART Account Has Been Deleted',
+        eventType: 'account_deleted',
+        headline: 'Account Deletion Confirmed',
+        bodyHtml: `
+          <p>Hello ${escapeHtml(previousName || 'Customer')},</p>
+          <p>Your AIDOOMART ${escapeHtml(user.role)} account has been permanently closed and your personal profile information has been removed.</p>
+          <p>Anonymized past order receipts may be retained solely as required for accounting, dispute, and legal obligations. If you did not request this deletion, please contact AIDOOMART Support immediately.</p>
+        `,
+        ctaLabel: 'Contact Support',
+        ctaUrl: `${getAppBaseUrl(req)}/contact`,
+      },
+    });
+  }
+
+  invalidateMarketplaceCache();
+
+  const clearCookieOpts = getCookieOptions(req, 0);
+  res.clearCookie('aidomart_session', clearCookieOpts);
+  res.clearCookie('aidomart_device', clearCookieOpts);
+
+  return res.json({
+    deleted: true,
+    message: 'Your account has been permanently deleted and signed out.',
+  });
+});
+
 // ============================================================
 // SOCIAL SIGN-IN (GOOGLE / GMAIL)
 // ============================================================
@@ -1209,19 +1511,37 @@ function isGoogleOAuthConfigured(): boolean {
   return Boolean(process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim());
 }
 
+function safeJsonForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function normalizeSafeRelativeRedirect(rawPath: string | undefined): string {
+  if (!rawPath) return '/';
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '/';
+  }
+  return trimmed;
+}
+
 function renderOAuthPopupResultHtml(params: {
   ok: boolean;
   provider: 'google';
   message: string;
   redirectPath?: string;
 }): string {
-  const payload = JSON.stringify({
+  const payload = safeJsonForInlineScript({
     type: params.ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
     provider: params.provider,
     error: params.ok ? undefined : params.message,
   });
   const fallbackPath = params.ok
-    ? params.redirectPath || '/'
+    ? normalizeSafeRelativeRedirect(params.redirectPath)
     : `/login?oauth_error=${encodeURIComponent(params.message)}`;
   const safeMessage = escapeHtml(params.message);
 
@@ -1253,7 +1573,7 @@ function renderOAuthPopupResultHtml(params: {
         window.opener.postMessage(msg, window.location.origin);
         setTimeout(function () { window.close(); }, 150);
       } else {
-        window.location.href = ${JSON.stringify(fallbackPath)};
+        window.location.href = ${safeJsonForInlineScript(fallbackPath)};
       }
     })();
   </script>
@@ -1421,6 +1741,29 @@ async function completeOAuthLogin(
 
   createSessionAndSetCookie(req, res, user.id);
   await recordLoginDeviceAndNotify(req, res, user);
+
+  if (user.role === 'admin') {
+    const adminFlags = db
+      .prepare(`SELECT is_main_admin FROM users WHERE id = ?`)
+      .get(user.id) as { is_main_admin?: number } | undefined;
+    const isMain =
+      Boolean(adminFlags?.is_main_admin) ||
+      String(user.email || '').trim().toLowerCase() === SINGLE_ADMIN_EMAIL;
+    const oauthProviderLabel = opts.provider === 'google' ? 'Google Sign-In' : 'OAuth';
+    recordAdminOversightLog({
+      actorUserId: user.id,
+      actorName: user.full_name,
+      actorEmail: user.email,
+      actorIsMainAdmin: isMain,
+      category: 'login',
+      actionType: 'admin_login_oauth',
+      targetType: 'session',
+      targetId: user.id,
+      summary: `Signed in to admin portal via ${oauthProviderLabel}`,
+      details: String(req.headers['user-agent'] || '').slice(0, 200),
+      ipAddress: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(),
+    });
+  }
 
   const redirectPath =
     user.role === 'admin'

@@ -195,7 +195,6 @@ export interface MarketplaceCategory {
 
 export interface ActiveProductPromo {
   id: number;
-  code: string;
   title: string;
   campaignType: string;
   discountPercent: number;
@@ -203,6 +202,9 @@ export interface ActiveProductPromo {
   firstTimeOnly: boolean;
   appliesTo: 'all' | 'selected';
   expiresAt: string;
+  isAutomatic: boolean;
+  minOrderAmount?: number;
+  maxDiscountAmount?: number;
 }
 
 export interface QuantityTier {
@@ -458,6 +460,10 @@ export interface PromoCode {
   discountPercent: number;
   appliesTo: 'all' | 'selected';
   firstTimeOnly: boolean;
+  newAccountDays?: number;
+  minOrderAmount?: number;
+  maxDiscountAmount?: number;
+  isAutomatic: boolean;
   startsAt: string;
   expiresAt: string;
   manuallyEnded: boolean;
@@ -496,6 +502,7 @@ export interface SellerPromotion {
   adminNote: string | null;
   discountPercent?: number | null;
   promoCode?: string | null;
+  isAutomaticPromo?: boolean;
   createdAt: string;
 }
 
@@ -745,6 +752,8 @@ export interface AdminReviewModeration {
   isPublicHidden: boolean;
   adminModerationNote: string;
   createdAt: string;
+  openReportCount?: number;
+  reportReasons?: string;
 }
 
 

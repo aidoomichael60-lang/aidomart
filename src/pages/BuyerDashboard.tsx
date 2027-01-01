@@ -20,7 +20,9 @@ import { useWishlist } from '../context/WishlistContext';
 import type { BuyerConversation, Complaint, Order } from '../types/marketplace';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { SafeAssetImage } from '../components/SafeAssetImage';
+import { getCampaignTheme } from '../utils/campaignTheme';
 import { WhatsAppIcon, buildWhatsAppUrl } from '../components/WhatsAppIcon';
+import { DeleteAccountCard } from '../components/DeleteAccountCard';
 import { useLoginGreeting } from '../utils/greeting';
 
 interface BuyerDashboardProps {
@@ -32,7 +34,7 @@ type BuyerTab = 'orders' | 'wishlist' | 'messages' | 'reviews' | 'complaints' | 
 
 export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps) {
   const { user, refreshUser } = useAuth();
-  const { addToCart } = useCart();
+  const { addToCart, clearCart } = useCart();
   const { items: wishlistItems, loading: loadingWishlist, removeFromWishlist } = useWishlist();
   const { greeting } = useLoginGreeting(user);
   const [tab, setTab] = useState<BuyerTab>(() => {
@@ -628,14 +630,17 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
                           >
                             {p.title}
                           </button>
-                          {p.activePromo && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-orange-50 border border-orange-200 text-[#EA580C] text-[10px] font-bold">
-                              <Tag className="w-3 h-3" />
-                              <span>
-                                {p.activePromo.discountPercent}% OFF · {p.activePromo.code}
+                          {p.activePromo && (() => {
+                            const theme = getCampaignTheme(p.activePromo.campaignType, p.activePromo.title);
+                            return (
+                              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${theme.chipClass}`}>
+                                <Tag className="w-3 h-3" />
+                                <span>
+                                  {theme.badgeTag} · {p.activePromo.discountPercent}% OFF
+                                </span>
                               </span>
-                            </span>
-                          )}
+                            );
+                          })()}
                         </div>
 
                         <p className="text-xs text-slate-600">
@@ -1090,66 +1095,77 @@ export function BuyerDashboard({ initialQuery, onNavigate }: BuyerDashboardProps
 
       {/* ACCOUNT SETTINGS & SECURITY */}
       {tab === 'profile' && (
-        <div className="max-w-xl bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6">
-          <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
-            Account Settings & Security
-          </h2>
+        <div className="max-w-xl space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6">
+            <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
+              Account Settings & Security
+            </h2>
 
-          <form onSubmit={handleSavePreferences} className="space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name</label>
-              <input
-                type="text"
-                required
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Telephone</label>
-              <input
-                type="tel"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-              />
-            </div>
-            <label className="flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={soundEnabled}
-                onChange={(e) => setSoundEnabled(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Play alert chime for new order &amp; message notifications</span>
-            </label>
-            <label className="flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={login2faEnabled}
-                onChange={(e) => setLogin2faEnabled(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Require email verification code on login</span>
-            </label>
+            <form onSubmit={handleSavePreferences} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Telephone</label>
+                <input
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                />
+              </div>
+              <label className="flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={soundEnabled}
+                  onChange={(e) => setSoundEnabled(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Play alert chime for new order &amp; message notifications</span>
+              </label>
+              <label className="flex items-center gap-2.5 text-sm text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={login2faEnabled}
+                  onChange={(e) => setLogin2faEnabled(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Require email verification code on login</span>
+              </label>
 
-            {prefMsg && (
-              <p className="text-xs text-emerald-700 flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4" />
-                <span>{prefMsg}</span>
-              </p>
-            )}
+              {prefMsg && (
+                <p className="text-xs text-emerald-700 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{prefMsg}</span>
+                </p>
+              )}
 
-            <div className="pt-2">
-              <button
-                type="submit"
-                className="px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold"
-              >
-                Save Account Settings
-              </button>
-            </div>
-          </form>
+              <div className="pt-2">
+                <button
+                  type="submit"
+                  className="px-4 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-[#122E53] text-white text-xs font-semibold"
+                >
+                  Save Account Settings
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <DeleteAccountCard
+            role="buyer"
+            onDeleted={async () => {
+              clearCart();
+              await refreshUser();
+              onNavigate('/');
+            }}
+          />
         </div>
       )}
     </div>

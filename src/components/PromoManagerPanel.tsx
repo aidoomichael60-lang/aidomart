@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import {
   CalendarClock,
   CheckCircle2,
+  Lock,
+  PartyPopper,
   Pencil,
   RotateCcw,
   StopCircle,
@@ -12,21 +14,14 @@ import {
 import { apiRequest, emitDataChanged } from '../lib/api';
 import type { Product, PromoCode } from '../types/marketplace';
 import { WhatsAppIcon, buildWhatsAppShareMessageUrl } from './WhatsAppIcon';
+import { PromoTagGraphic } from './PromoTagGraphic';
+import { OCCASION_CAMPAIGN_OPTIONS, getCampaignTheme } from '../utils/campaignTheme';
 
 interface PromoManagerPanelProps {
   sellerProducts: Product[];
   sellerUserId?: number;
   sellerBusinessName?: string;
 }
-
-const CAMPAIGN_TYPES = [
-  'General Promotion',
-  'Special Occasion',
-  'Anniversary',
-  'Seasonal Sale',
-  'Celebration',
-  'First-Time Customers',
-];
 
 const QUICK_DISCOUNTS = [5, 10, 20, 30, 50];
 
@@ -46,6 +41,7 @@ export function PromoManagerPanel({
   const [loading, setLoading] = useState(true);
 
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [isAutomatic, setIsAutomatic] = useState(true);
   const [title, setTitle] = useState('');
   const [campaignType, setCampaignType] = useState('General Promotion');
   const [code, setCode] = useState('');
@@ -53,6 +49,9 @@ export function PromoManagerPanel({
   const [appliesTo, setAppliesTo] = useState<'all' | 'selected'>('all');
   const [selectedProductIds, setSelectedProductIds] = useState<number[]>([]);
   const [firstTimeOnly, setFirstTimeOnly] = useState(false);
+  const [newAccountDays, setNewAccountDays] = useState('30');
+  const [minOrderAmount, setMinOrderAmount] = useState('');
+  const [maxDiscountAmount, setMaxDiscountAmount] = useState('');
   const [startsAt, setStartsAt] = useState(() => toDatetimeLocalValue(new Date()));
   const [expiresAt, setExpiresAt] = useState(() =>
     toDatetimeLocalValue(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000))
@@ -83,6 +82,7 @@ export function PromoManagerPanel({
 
   const resetForm = () => {
     setEditingId(null);
+    setIsAutomatic(true);
     setTitle('');
     setCampaignType('General Promotion');
     setCode('');
@@ -90,6 +90,9 @@ export function PromoManagerPanel({
     setAppliesTo('all');
     setSelectedProductIds([]);
     setFirstTimeOnly(false);
+    setNewAccountDays('30');
+    setMinOrderAmount('');
+    setMaxDiscountAmount('');
     setStartsAt(toDatetimeLocalValue(new Date()));
     setExpiresAt(toDatetimeLocalValue(new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)));
     setProductFilter('');
@@ -99,13 +102,17 @@ export function PromoManagerPanel({
     setMessage('');
     setError('');
     setEditingId(p.id);
-    setTitle(p.title || p.code);
+    setIsAutomatic(Boolean(p.isAutomatic));
+    setTitle(p.title || (p.isAutomatic ? 'General Sale' : p.code));
     setCampaignType(p.campaignType || 'General Promotion');
-    setCode(p.code);
+    setCode(p.isAutomatic ? '' : p.code);
     setDiscountPercent(String(p.discountPercent));
     setAppliesTo(p.appliesTo);
     setSelectedProductIds(p.productIds || []);
     setFirstTimeOnly(Boolean(p.firstTimeOnly));
+    setNewAccountDays(String(p.newAccountDays ?? 30));
+    setMinOrderAmount(p.minOrderAmount && p.minOrderAmount > 0 ? String(p.minOrderAmount) : '');
+    setMaxDiscountAmount(p.maxDiscountAmount && p.maxDiscountAmount > 0 ? String(p.maxDiscountAmount) : '');
     setStartsAt(toDatetimeLocalValue(p.startsAt));
     setExpiresAt(toDatetimeLocalValue(p.expiresAt));
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -138,13 +145,17 @@ export function PromoManagerPanel({
     setSaving(true);
     try {
       const payload = {
+        isAutomatic,
         title: title.trim(),
         campaignType,
-        code: code.trim().toUpperCase(),
+        code: isAutomatic ? '' : code.trim().toUpperCase(),
         discountPercent: Number(discountPercent),
         appliesTo,
         productIds: appliesTo === 'selected' ? selectedProductIds : [],
         firstTimeOnly,
+        newAccountDays: firstTimeOnly ? Number(newAccountDays) : 30,
+        minOrderAmount: minOrderAmount.trim() ? Number(minOrderAmount) : 0,
+        maxDiscountAmount: maxDiscountAmount.trim() ? Number(maxDiscountAmount) : 0,
         startsAt: new Date(startsAt).toISOString(),
         expiresAt: new Date(expiresAt).toISOString(),
       };
@@ -232,16 +243,57 @@ export function PromoManagerPanel({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="font-display text-lg font-bold text-[#0B1F3A]">
-              {editingId ? 'Edit Store Promotion' : 'Create Store Promotion & Discount Code'}
+              {editingId ? 'Edit Store Promotion' : 'Create Store Sale or Private Promo Code'}
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Active promotions automatically display a percentage discount tag and savings preview on your eligible products so buyers notice deals immediately, and redeem when buyers apply your code at checkout.
+              Run a public <strong>General Sale</strong> (auto-applied with a celebratory % OFF badge and no code needed) or create a <strong>Private Promo Code</strong> that stays hidden from product pages so only buyers you share it with can redeem it.
             </p>
           </div>
           <Tag className="w-5 h-5 text-[#F97316] shrink-0" />
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 pt-2">
+          {/* Promotion Type Selector */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={Boolean(editingId)}
+              onClick={() => setIsAutomatic(true)}
+              className={`text-left p-3.5 rounded-xl border transition-colors disabled:opacity-70 ${
+                isAutomatic
+                  ? 'border-[#F97316] bg-orange-50/70 ring-1 ring-[#F97316]'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0B1F3A]">
+                <PartyPopper className="w-4 h-4 text-[#F97316] shrink-0" />
+                <span>General Sale (No Code Needed)</span>
+              </div>
+              <p className="text-[11px] text-slate-600 mt-1">
+                Displays a celebratory % OFF badge on eligible products and automatically deducts at checkout for buyers.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={Boolean(editingId)}
+              onClick={() => setIsAutomatic(false)}
+              className={`text-left p-3.5 rounded-xl border transition-colors disabled:opacity-70 ${
+                !isAutomatic
+                  ? 'border-[#0B1F3A] bg-slate-50 ring-1 ring-[#0B1F3A]'
+                  : 'border-slate-200 bg-white hover:bg-slate-50'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-xs font-bold text-[#0B1F3A]">
+                <Lock className="w-4 h-4 text-[#0B1F3A] shrink-0" />
+                <span>Private Promo Code (Hidden)</span>
+              </div>
+              <p className="text-[11px] text-slate-600 mt-1">
+                Never shown publicly on product pages. Share the code privately via WhatsApp or social media for checkout use.
+              </p>
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -253,7 +305,7 @@ export function PromoManagerPanel({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="e.g. 1st Anniversary Sale"
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs"
               />
             </div>
 
@@ -266,37 +318,43 @@ export function PromoManagerPanel({
                 onChange={(e) => {
                   const next = e.target.value;
                   setCampaignType(next);
-                  if (next === 'First-Time Customers') {
+                  if (next === 'First-Time Customers' || next === 'Newcomer Welcome') {
                     setFirstTimeOnly(true);
                   }
                 }}
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs bg-white"
               >
-                {CAMPAIGN_TYPES.map((ct) => (
-                  <option key={ct} value={ct}>
-                    {ct}
+                {OCCASION_CAMPAIGN_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
                   </option>
                 ))}
               </select>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Promotional Code *
-              </label>
-              <input
-                type="text"
-                required
-                disabled={Boolean(editingId)}
-                value={code}
-                onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))}
-                placeholder="e.g. ANNIV50"
-                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono uppercase disabled:bg-slate-100 disabled:text-slate-500"
-              />
-              {editingId && (
-                <p className="text-[11px] text-slate-500 mt-0.5">Promo code cannot be renamed after creation.</p>
-              )}
-            </div>
+            {!isAutomatic ? (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Private Promo Code *
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={Boolean(editingId)}
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))}
+                  placeholder="e.g. VIP20"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-base sm:text-xs font-mono uppercase disabled:bg-slate-100 disabled:text-slate-500"
+                />
+                {editingId && (
+                  <p className="text-[11px] text-slate-500 mt-0.5">Promo code cannot be renamed after creation.</p>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                <span>No code needed — discount applies automatically at checkout on the products you pick.</span>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -357,6 +415,86 @@ export function PromoManagerPanel({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Min. Order Spend (GHS, optional)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={1000000}
+                step="1"
+                value={minOrderAmount}
+                onChange={(e) => setMinOrderAmount(e.target.value)}
+                placeholder="0 = no minimum"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Max Discount Cap (GHS, optional)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={1000000}
+                step="1"
+                value={maxDiscountAmount}
+                onChange={(e) => setMaxDiscountAmount(e.target.value)}
+                placeholder="0 = no cap"
+                className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-mono bg-white"
+              />
+            </div>
+            {firstTimeOnly && (
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Newcomer Window (1st order only)
+                </label>
+                <select
+                  value={newAccountDays}
+                  onChange={(e) => setNewAccountDays(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white"
+                >
+                  <option value="7">First 7 days after signup</option>
+                  <option value="14">First 14 days after signup</option>
+                  <option value="30">First 30 days (Default)</option>
+                  <option value="60">First 60 days after signup</option>
+                  <option value="0">Any time before 1st order</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          {isAutomatic && (() => {
+            const previewTheme = getCampaignTheme(campaignType, title);
+            const isDark = previewTheme.id === 'newyear' || previewTheme.id === 'blackfriday';
+            return (
+              <div className={`rounded-xl border p-3 flex items-center gap-3 ${previewTheme.bannerClass}`}>
+                <PromoTagGraphic
+                  discountPercent={Math.max(1, Math.min(90, Number(discountPercent) || 10))}
+                  campaignType={campaignType}
+                  title={title}
+                  size="md"
+                  className="shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className={`text-[11px] font-semibold ${isDark ? 'text-amber-200/90' : 'text-slate-500'}`}>
+                    Live Celebration Preview · {previewTheme.label}
+                  </p>
+                  <p className={`text-xs sm:text-sm font-bold truncate ${previewTheme.titleTextClass}`}>
+                    {Number(discountPercent) || 10}% OFF · {title.trim() || previewTheme.shortSaleLabel}
+                  </p>
+                  <p className={`text-[11px] truncate ${isDark ? 'text-slate-200' : 'text-slate-600'}`}>
+                    Applies automatically across {appliesTo === 'all' ? 'all store items' : `${selectedProductIds.length} selected item(s)`} at checkout
+                    {Number(minOrderAmount) > 0 ? ` · Min GHS ${Number(minOrderAmount).toFixed(0)}` : ''}
+                    {Number(maxDiscountAmount) > 0 ? ` · Up to GHS ${Number(maxDiscountAmount).toFixed(0)} off` : ''}
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Product Targeting Options */}
           <div className="p-3.5 sm:p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -368,7 +506,7 @@ export function PromoManagerPanel({
                   onChange={(e) => setFirstTimeOnly(e.target.checked)}
                   className="rounded border-slate-300 text-[#F97316]"
                 />
-                <span>Restrict to First-Time Store Customers Only</span>
+                <span>1st-Time Store Customers Only</span>
               </label>
             </div>
 
@@ -384,7 +522,9 @@ export function PromoManagerPanel({
               >
                 <p className="text-xs font-bold text-[#0B1F3A]">Option A: All Store Products</p>
                 <p className="text-[11px] text-slate-600 mt-0.5">
-                  Applies to every published product in your store when buyers enter the code.
+                  {isAutomatic
+                    ? 'Applies automatically to every published product in your store — no code required.'
+                    : 'Applies to every published product in your store when buyers enter your private code.'}
                 </p>
               </button>
 
@@ -508,12 +648,28 @@ export function PromoManagerPanel({
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
+                      {p.isAutomatic && (() => {
+                        const rowTheme = getCampaignTheme(p.campaignType, p.title);
+                        return (
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${rowTheme.chipClass}`}>
+                            {rowTheme.badgeTag}
+                          </span>
+                        );
+                      })()}
                       <span className="font-display text-sm sm:text-base font-bold text-[#0B1F3A]">
-                        {p.title || p.code}
+                        {p.title || (p.isAutomatic ? 'General Sale' : p.code)}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-[#0B1F3A]">
-                        {p.code}
-                      </span>
+                      {p.isAutomatic ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800">
+                          <PartyPopper className="w-3 h-3" />
+                          <span>General Sale · No Code</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-[#0B1F3A]">
+                          <Lock className="w-3 h-3 text-slate-500" />
+                          <span>{p.code}</span>
+                        </span>
+                      )}
                       <span className="px-2 py-0.5 rounded bg-orange-50 border border-orange-200 font-mono text-xs font-bold text-[#F97316] tabular-nums">
                         {p.discountPercent}% OFF
                       </span>
@@ -527,9 +683,18 @@ export function PromoManagerPanel({
                       {p.firstTimeOnly && (
                         <span className="inline-flex items-center gap-1 font-semibold text-indigo-700">
                           <Users className="w-3 h-3" />
-                          First-time store customers only
+                          1st-time customers ·{' '}
+                          {!p.newAccountDays || p.newAccountDays === 0
+                            ? 'any time before 1st order'
+                            : `${p.newAccountDays}-day window`}
                         </span>
                       )}
+                      {p.minOrderAmount && p.minOrderAmount > 0 ? (
+                        <span>Min spend: <strong>GHS {p.minOrderAmount.toFixed(2)}</strong></span>
+                      ) : null}
+                      {p.maxDiscountAmount && p.maxDiscountAmount > 0 ? (
+                        <span>Max off: <strong>GHS {p.maxDiscountAmount.toFixed(2)}</strong></span>
+                      ) : null}
                       <span>
                         Usage: <strong className="tabular-nums">{p.usageCount}</strong>{' '}
                         {p.usageCount === 1 ? 'order' : 'orders'}
@@ -542,9 +707,13 @@ export function PromoManagerPanel({
                     {p.effectiveStatus === 'Active' && (
                       <a
                         href={buildWhatsAppShareMessageUrl(
-                          `Shop ${sellerBusinessName || 'our store'} on AIDOOMART! Use promo code ${p.code} for ${p.discountPercent}% OFF (${p.title || 'Special Offer'}): ${window.location.origin}${
-                            sellerUserId ? `/seller/${sellerUserId}` : '/shop'
-                          }`
+                          p.isAutomatic
+                            ? `SALE ON ${sellerBusinessName || 'our store'} at AIDOOMART! Enjoy ${p.discountPercent}% OFF (${p.title || 'General Sale'}) — automatically applied at checkout, no code needed: ${window.location.origin}${
+                                sellerUserId ? `/seller/${sellerUserId}` : '/shop'
+                              }`
+                            : `Exclusive offer from ${sellerBusinessName || 'our store'} on AIDOOMART! Use private promo code ${p.code} at checkout for ${p.discountPercent}% OFF (${p.title || 'Special Offer'}): ${window.location.origin}${
+                                sellerUserId ? `/seller/${sellerUserId}` : '/shop'
+                              }`
                         )}
                         target="_blank"
                         rel="noopener noreferrer"
