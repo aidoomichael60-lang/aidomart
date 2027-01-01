@@ -35,7 +35,7 @@ export const DEFAULT_FAQS: DefaultFaqSeed[] = [
     sortOrder: 2,
     question: 'How do I create a buyer account?',
     answer:
-      'Click "Register" in the navigation bar, select "Buyer Account", enter your full name, email address, optional phone number, and a strong password (or continue with Google where enabled), then verify your email address using the 6-digit verification code sent to your inbox.',
+      'Click "Register" in the navigation bar, select "Buyer Account", enter your full name, email address, phone number, and a strong password (or continue with Google where enabled), then verify your email address using the 6-digit verification code sent to your inbox.',
   },
   {
     category: 'buyer',
@@ -484,7 +484,7 @@ export const DEFAULT_POLICIES: Record<string, PolicyDocumentData> = {
           'AIDOOMART collects only the information necessary to operate a safe, verifiable multi-vendor marketplace:',
         ],
         bullets: [
-          'Buyer Account Data: Full name, email address, optional telephone number, encrypted password hash, and sign-in preferences.',
+          'Buyer Account Data: Full name, email address, telephone number, encrypted password hash, and sign-in preferences.',
           'Seller Account & Confidential KYC Data: Legal name, trading/business name, email, telephone number, physical operating address, GhanaPostGPS digital address, Ghana Card ID number and front/back scan, business photos, settlement account details (where configured), and supporting business registration documents uploaded for admin approval.',
           'Order & Fulfillment Data: Purchased product details, quantities, selected variations, delivery addresses/landmarks, phone numbers, tracking milestones, handover PIN status, and refund/complaint explanations.',
           'Technical & Session Data: Essential HTTP-only authentication session cookies, CSRF tokens, IP-based rate-limiting records for abuse prevention, and basic browser analytics where enabled.',

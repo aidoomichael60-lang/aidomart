@@ -260,6 +260,78 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
       assert.equal(loaderRuns, 1, '50 concurrent cold requests must trigger only 1 DB load');
       assert.equal(results.every((r) => r.data.run === 1), true);
     });
+
+    it('normalizes Ghana phone numbers and handles mNotify + Arkesel SMS safely', async () => {
+      const smsMod = await import('../server/sms.ts');
+      assert.equal(smsMod.normalizeGhanaPhoneForSms('024 123 4567'), '233241234567');
+      assert.equal(smsMod.normalizeGhanaPhoneForSms('+233201234567'), '233201234567');
+      assert.equal(smsMod.normalizeGhanaPhoneForSms('233551234567'), '233551234567');
+      assert.equal(smsMod.normalizeGhanaPhoneForSms('123'), null);
+      assert.equal(smsMod.normalizeGhanaPhoneForMnotify('+233 24 123 4567'), '0241234567');
+      assert.equal(smsMod.normalizeGhanaPhoneForMnotify('0201234567'), '0201234567');
+
+      const origFetch = globalThis.fetch;
+      const prevProvider = process.env.SMS_PROVIDER;
+      const prevMnotify = process.env.MNOTIFY_API_KEY;
+      const prevArkesel = process.env.ARKESEL_API_KEY;
+      const prevSender = process.env.MNOTIFY_SENDER_ID;
+
+      try {
+        delete process.env.SMS_PROVIDER;
+        delete process.env.MNOTIFY_API_KEY;
+        delete process.env.ARKESEL_API_KEY;
+
+        assert.equal(smsMod.resolveSmsProvider(), null);
+        const unconfigured = await smsMod.sendLoginOtpSms({ phone: '0241234567', otpCode: '123456' });
+        assert.equal(unconfigured.delivered, false);
+        assert.equal(unconfigured.status, 'not_configured');
+
+        // Configure mNotify and mock fetch to verify request payload & code 2000 handling
+        process.env.MNOTIFY_API_KEY = 'secret-test-key-xyz';
+        process.env.MNOTIFY_SENDER_ID = 'AIDOO MART!';
+        assert.equal(smsMod.resolveSmsProvider(), 'mnotify');
+
+        let seenUrl = '';
+        let seenBody: any = null;
+        globalThis.fetch = (async (input: any, init?: any) => {
+          seenUrl = String(input);
+          seenBody = JSON.parse(String(init?.body || '{}'));
+          return new Response(
+            JSON.stringify({ status: 'success', code: '2000', summary: { total_sent: 1 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }) as typeof fetch;
+
+        const sent = await smsMod.sendLoginOtpSms({ phone: '+233241234567', otpCode: '654321' });
+        assert.equal(sent.delivered, true);
+        assert.equal(sent.status, 'sent');
+        assert.equal(sent.provider, 'mnotify');
+        assert.ok(seenUrl.startsWith('https://api.mnotify.com/api/sms/quick?key='));
+        assert.deepEqual(seenBody.recipient, ['0241234567']);
+        assert.equal(seenBody.sender, 'AIDOOMART');
+        assert.equal(seenBody.is_schedule, false);
+        assert.ok(seenBody.message.includes('654321'));
+
+        // Network failure must NOT leak the mNotify API key in the error message
+        globalThis.fetch = (async () => {
+          throw new Error(`fetch failed for ${seenUrl}`);
+        }) as typeof fetch;
+        const failed = await smsMod.sendLoginOtpSms({ phone: '0241234567', otpCode: '654321' });
+        assert.equal(failed.delivered, false);
+        assert.equal(failed.status, 'failed');
+        assert.equal(failed.error?.includes('secret-test-key-xyz'), false);
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevProvider === undefined) delete process.env.SMS_PROVIDER;
+        else process.env.SMS_PROVIDER = prevProvider;
+        if (prevMnotify === undefined) delete process.env.MNOTIFY_API_KEY;
+        else process.env.MNOTIFY_API_KEY = prevMnotify;
+        if (prevArkesel === undefined) delete process.env.ARKESEL_API_KEY;
+        else process.env.ARKESEL_API_KEY = prevArkesel;
+        if (prevSender === undefined) delete process.env.MNOTIFY_SENDER_ID;
+        else process.env.MNOTIFY_SENDER_ID = prevSender;
+      }
+    });
   });
 
   // =========================================================================
@@ -312,6 +384,20 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
   describe('3. Integration & System (E2E) Tests', () => {
     it('completes full buyer flow: register, verify, login, checkout with idempotency dedup, review report, and delete account', async () => {
       const buyerEmail = 'buyer-e2e@aidomart.local';
+
+      // Phone number is required for all new buyer and seller accounts
+      const missingPhoneRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          role: 'buyer',
+          fullName: 'No Phone Buyer',
+          email: 'nophone@aidomart.local',
+          phone: '',
+          password: buyerPassword,
+        }),
+      });
+      assert.equal(missingPhoneRes.status, 400, 'Registration without a phone number must be rejected');
 
       // Register (should not crash even without external SMTP keys configured)
       const regRes = await fetch(`${baseUrl}/api/auth/register`, {

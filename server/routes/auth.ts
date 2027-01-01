@@ -22,6 +22,7 @@ import { getAppBaseUrl, getPlatformSetting, requireAuth } from '../middleware.ts
 import { invalidateMarketplaceCache } from '../cache.ts';
 import { enqueueJob } from '../jobs.ts';
 import { SELLER_AGREEMENT_VERSION } from '../paystack.ts';
+import { sendLoginOtpSms } from '../sms.ts';
 
 export const authRouter = Router();
 
@@ -329,6 +330,9 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
     if (!fullName || fullName.length < 2) {
       return res.status(400).json({ error: 'Please enter your full legal name.' });
     }
+    if (!phone || phone.replace(/\D/g, '').length < 9) {
+      return res.status(400).json({ error: 'A valid telephone number is required to create your account.' });
+    }
 
     const strength = validatePasswordStrength(password);
     if (!strength.valid) {
@@ -365,9 +369,6 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
       saveAsDraft = Boolean(req.body?.saveAsDraft);
       agreementAccepted = Boolean(req.body?.agreementAccepted);
 
-      if (!phone) {
-        return res.status(400).json({ error: 'Telephone number is required for seller accounts.' });
-      }
       if (!businessName) {
         return res.status(400).json({ error: 'Business or trading name is required for seller registration.' });
       }
@@ -940,32 +941,46 @@ authRouter.post('/login', authLimiter, async (req: Request, res: Response) => {
       expiresAt
     );
 
-    const emailRes = await sendTransactionalEmail({
-      toEmail: user.email,
-      toName: user.full_name,
-      subject: 'Your AIDOOMART sign-in security code',
-      eventType: 'login_otp',
-      headline: 'Sign-In Security Verification',
-      bodyHtml: `
-        <p>Hello ${escapeHtml(user.full_name)},</p>
-        <p>Thank you for signing in to your <strong>AIDOOMART</strong> account. To keep your account protected, please enter the 6-digit security code below to complete your sign-in:</p>
-        ${buildOtpCardHtml(otpCode, 15)}
-        <p style="font-size:13px;color:#64748B;">For your security, never share this code with anyone—AIDOOMART staff will never ask for it. If you did not attempt to sign in, please reset your password immediately.</p>
-      `,
-    });
+    const [emailRes, smsRes] = await Promise.all([
+      sendTransactionalEmail({
+        toEmail: user.email,
+        toName: user.full_name,
+        subject: 'Your AIDOOMART sign-in security code',
+        eventType: 'login_otp',
+        headline: 'Sign-In Security Verification',
+        bodyHtml: `
+          <p>Hello ${escapeHtml(user.full_name)},</p>
+          <p>Thank you for signing in to your <strong>AIDOOMART</strong> account. To keep your account protected, please enter the 6-digit security code below to complete your sign-in:</p>
+          ${buildOtpCardHtml(otpCode, 15)}
+          <p style="font-size:13px;color:#64748B;">For your security, never share this code with anyone—AIDOOMART staff will never ask for it. If you did not attempt to sign in, please reset your password immediately.</p>
+        `,
+      }),
+      user.phone
+        ? sendLoginOtpSms({ phone: user.phone, otpCode, expiresMinutes: 15 })
+        : Promise.resolve({ delivered: false, status: 'not_configured' as const }),
+    ]);
 
-    if (!emailRes.delivered) {
+    if (!emailRes.delivered && !smsRes.delivered) {
       return res.status(503).json({
         error: 'Unable to send your login verification code right now. Please try again shortly.',
         requiresLoginOtp: false,
         emailStatus: emailRes.status,
+        smsStatus: smsRes.status,
       });
     }
+
+    const message =
+      emailRes.delivered && smsRes.delivered
+        ? 'A 6-digit login verification code has been sent to your phone and email address.'
+        : smsRes.delivered
+          ? 'A 6-digit login verification code has been sent to your phone via SMS.'
+          : 'A 6-digit login verification code has been sent to your email address.';
 
     return res.json({
       requiresLoginOtp: true,
       email: user.email,
-      message: 'A 6-digit login verification code has been sent to your email address.',
+      smsDelivered: smsRes.delivered,
+      message,
     });
   }
 
@@ -1150,7 +1165,7 @@ authRouter.post('/resend-login-code', authLimiter, async (req: Request, res: Res
 
   const user = db
     .prepare(
-      `SELECT id, email, full_name, role, email_verified, account_status
+      `SELECT id, email, full_name, phone, role, email_verified, account_status
        FROM users WHERE email = ?`
     )
     .get(email) as
@@ -1158,6 +1173,7 @@ authRouter.post('/resend-login-code', authLimiter, async (req: Request, res: Res
         id: number;
         email: string;
         full_name: string;
+        phone: string | null;
         role: 'buyer' | 'seller' | 'admin';
         email_verified: number;
         account_status: string;
@@ -1182,30 +1198,44 @@ authRouter.post('/resend-login-code', authLimiter, async (req: Request, res: Res
      VALUES (?, 'login_otp', ?, 5, ?)`
   ).run(user.id, otpHash, expiresAt);
 
-  const emailRes = await sendTransactionalEmail({
-    toEmail: user.email,
-    toName: user.full_name,
-    subject: 'Your new AIDOOMART sign-in security code',
-    eventType: 'login_otp_resend',
-    headline: 'Fresh Sign-In Security Code',
-    bodyHtml: `
-      <p>Hello ${escapeHtml(user.full_name)},</p>
-      <p>Here is your new 6-digit security verification code to complete signing in to <strong>AIDOOMART</strong>:</p>
-      ${buildOtpCardHtml(otpCode, 15)}
-      <p style="font-size:13px;color:#64748B;">For your protection, any previous login code has been cancelled. If you did not request this code, please reset your password immediately.</p>
-    `,
-  });
+  const [emailRes, smsRes] = await Promise.all([
+    sendTransactionalEmail({
+      toEmail: user.email,
+      toName: user.full_name,
+      subject: 'Your new AIDOOMART sign-in security code',
+      eventType: 'login_otp_resend',
+      headline: 'Fresh Sign-In Security Code',
+      bodyHtml: `
+        <p>Hello ${escapeHtml(user.full_name)},</p>
+        <p>Here is your new 6-digit security verification code to complete signing in to <strong>AIDOOMART</strong>:</p>
+        ${buildOtpCardHtml(otpCode, 15)}
+        <p style="font-size:13px;color:#64748B;">For your protection, any previous login code has been cancelled. If you did not request this code, please reset your password immediately.</p>
+      `,
+    }),
+    user.phone
+      ? sendLoginOtpSms({ phone: user.phone, otpCode, expiresMinutes: 15 })
+      : Promise.resolve({ delivered: false, status: 'not_configured' as const }),
+  ]);
 
-  if (!emailRes.delivered) {
+  if (!emailRes.delivered && !smsRes.delivered) {
     return res.status(503).json({
       error: 'Unable to deliver a new login verification code right now. Please try again shortly.',
       emailDelivered: false,
+      smsDelivered: false,
     });
   }
 
+  const message =
+    emailRes.delivered && smsRes.delivered
+      ? 'A new 6-digit login verification code has been sent to your phone and email.'
+      : smsRes.delivered
+        ? 'A new 6-digit login verification code has been sent to your phone via SMS.'
+        : 'A new 6-digit login verification code has been sent to your email.';
+
   return res.json({
-    message: 'A new 6-digit login verification code has been sent to your email.',
-    emailDelivered: true,
+    message,
+    emailDelivered: emailRes.delivered,
+    smsDelivered: smsRes.delivered,
   });
 });
 

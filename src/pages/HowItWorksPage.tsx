@@ -29,7 +29,7 @@ const BUYER_STEPS = [
     step: '02',
     title: 'Create a Buyer Account',
     description:
-      'Register with your full name, email address, optional phone number, and password, then verify your email with the 6-digit code sent to you.',
+      'Register with your full name, email address, phone number, and password, then verify your email with the 6-digit code sent to you.',
   },
   {
     step: '03',

@@ -342,7 +342,11 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     setInfo('');
     setResendingCode(true);
     try {
-      const data = await apiRequest<{ message: string; emailDelivered: boolean }>(
+      const data = await apiRequest<{
+        message: string;
+        emailDelivered: boolean;
+        smsDelivered?: boolean;
+      }>(
         '/api/auth/resend-login-code',
         {
           method: 'POST',
@@ -352,7 +356,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
       setResendCooldown(30);
       lastAutoOtpRef.current = '';
       setOtpCode('');
-      if (data.emailDelivered) {
+      if (data.emailDelivered || data.smsDelivered) {
         setInfo(data.message);
       } else {
         setError(data.message);
@@ -367,6 +371,10 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
   const handleRegister = async (saveAsDraft: boolean) => {
     setError('');
     setInfo('');
+    if (phone.replace(/\D/g, '').length < 9) {
+      setError('Please enter a valid telephone number to create your account.');
+      return;
+    }
     if (!saveAsDraft && !termsAccepted) {
       setError('Please agree to the Terms of Service and Privacy Policy to create your account.');
       return;
@@ -856,10 +864,10 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Telephone Number {regRole === 'seller' ? '*' : '(Optional)'}
+                    Telephone Number *
                   </label>
                   <PhoneInput
-                    required={regRole === 'seller'}
+                    required
                     value={phone}
                     onChange={setPhone}
                     placeholder="20 000 0000"
