@@ -391,6 +391,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         message: string;
         email: string;
         emailDelivered: boolean;
+        smsDelivered?: boolean;
         emailError?: string;
       }>('/api/auth/register', {
         method: 'POST',
@@ -413,7 +414,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
         },
       });
       await refreshUser();
-      if (data.emailDelivered) {
+      if (data.emailDelivered || data.smsDelivered) {
         setInfo(data.message);
       } else {
         setError(data.message);
@@ -453,12 +454,17 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
     setEmailVerifiedDone(false);
     setResendingCode(true);
     try {
-      const data = await apiRequest<{ message: string; emailDelivered: boolean; emailError?: string }>(
+      const data = await apiRequest<{
+        message: string;
+        emailDelivered: boolean;
+        smsDelivered?: boolean;
+        emailError?: string;
+      }>(
         '/api/auth/resend-verification',
         { method: 'POST', body: { email: unverifiedEmailPrompt || email } }
       );
       setResendCooldown(30);
-      if (data.emailDelivered) {
+      if (data.emailDelivered || data.smsDelivered) {
         setInfo(data.message);
       } else {
         setError(data.message);
@@ -719,7 +725,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                 <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700 flex items-start gap-2.5">
                   <KeyRound className="w-4 h-4 text-[#F97316] shrink-0 mt-0.5" />
                   <span>
-                    We sent a 6-digit login verification code to <strong>{otpTargetEmail || email}</strong>. Enter it below to complete sign-in.
+                    We sent a 6-digit login verification code to <strong>{otpTargetEmail || email}</strong> and your registered phone number (when SMS is active). Enter it below to complete sign-in.
                   </span>
                 </div>
                 <div>
@@ -1237,10 +1243,10 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
           <>
             <div>
               <h1 className="font-display text-2xl font-bold text-[#0B1F3A]">
-                Verify Your Email Address
+                Verify Your Account
               </h1>
               <p className="text-sm text-slate-600 mt-1">
-                Enter the 6-digit verification code sent to your email address.
+                Enter the 6-digit verification code sent to your email address and phone (when SMS is active).
               </p>
             </div>
 
@@ -1295,7 +1301,7 @@ export function AuthPages({ mode, initialQuery, onNavigate }: AuthPagesProps) {
                   disabled={submitting}
                   className="flex-1 py-2.5 px-4 rounded-lg bg-[#0B1F3A] text-white text-sm font-semibold hover:bg-[#122E53]"
                 >
-                  {submitting ? 'Verifying...' : 'Verify Email'}
+                  {submitting ? 'Verifying...' : 'Verify Account'}
                 </button>
                 <button
                   type="button"

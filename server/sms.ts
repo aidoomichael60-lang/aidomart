@@ -206,6 +206,34 @@ async function sendViaArkesel(params: {
   }
 }
 
+async function sendSmsMessage(params: {
+  phone: string | null | undefined;
+  message: string;
+}): Promise<SmsSendResult> {
+  const provider = resolveSmsProvider();
+  if (!provider) {
+    return { delivered: false, status: 'not_configured' };
+  }
+  if (provider === 'mnotify') {
+    return sendViaMnotify(params);
+  }
+  return sendViaArkesel(params);
+}
+
+/**
+ * Sends a warm welcome + 6-digit account verification code via SMS when someone registers.
+ * Kept strictly under 160 GSM-7 characters (1 SMS credit per signup).
+ */
+export async function sendWelcomeVerifySms(params: {
+  phone: string | null | undefined;
+  otpCode: string;
+  expiresMinutes?: number;
+}): Promise<SmsSendResult> {
+  const ttl = params.expiresMinutes ?? 15;
+  const message = `Welcome to AIDOOMART! Thank you for choosing us. Your verification code is ${params.otpCode} (expires in ${ttl} min). Never share this code.`;
+  return sendSmsMessage({ phone: params.phone, message });
+}
+
 /**
  * Sends a 6-digit login verification code via the configured Ghana SMS gateway
  * (mNotify for free real-phone trial SMS, or Arkesel for bulk/sandbox).
@@ -216,16 +244,7 @@ export async function sendLoginOtpSms(params: {
   otpCode: string;
   expiresMinutes?: number;
 }): Promise<SmsSendResult> {
-  const provider = resolveSmsProvider();
-  if (!provider) {
-    return { delivered: false, status: 'not_configured' };
-  }
-
   const ttl = params.expiresMinutes ?? 15;
   const message = `AIDOOMART security code: ${params.otpCode}. Expires in ${ttl} min. Do not share this code with anyone.`;
-
-  if (provider === 'mnotify') {
-    return sendViaMnotify({ phone: params.phone, message });
-  }
-  return sendViaArkesel({ phone: params.phone, message });
+  return sendSmsMessage({ phone: params.phone, message });
 }

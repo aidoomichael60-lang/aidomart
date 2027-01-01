@@ -22,7 +22,7 @@ import { getAppBaseUrl, getPlatformSetting, requireAuth } from '../middleware.ts
 import { invalidateMarketplaceCache } from '../cache.ts';
 import { enqueueJob } from '../jobs.ts';
 import { SELLER_AGREEMENT_VERSION } from '../paystack.ts';
-import { sendLoginOtpSms } from '../sms.ts';
+import { sendLoginOtpSms, sendWelcomeVerifySms } from '../sms.ts';
 
 export const authRouter = Router();
 
@@ -475,32 +475,35 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
     const baseUrl = getAppBaseUrl(req);
     const verifyUrl = `${baseUrl}/verify-email?email=${encodeURIComponent(email)}&code=${encodeURIComponent(rawCode)}`;
 
-    const emailRes = await sendTransactionalEmail({
-      toEmail: email,
-      toName: fullName,
-      subject: 'Welcome to AIDOOMART — Please verify your email address',
-      eventType: `register_${roleRaw}`,
-      dedupKey: `register_${userId}_${rawCode}`,
-      headline: `Welcome to AIDOOMART, ${fullName}!`,
-      bodyHtml: `
-        <p>Hello ${escapeHtml(fullName)},</p>
-        <p>Thank you for registering a <strong>${escapeHtml(roleRaw === 'seller' ? 'Seller' : 'Buyer')}</strong> account on <strong>AIDOOMART</strong>! We are delighted to welcome you to our marketplace.</p>
-        <p>${
-          roleRaw === 'seller'
-            ? 'Before our review team processes your seller application, please confirm your email address by entering the 6-digit verification code below (or by clicking the verification button):'
-            : 'To protect your account and get started shopping with verified independent sellers, please confirm your email address using the 6-digit verification code below (or by clicking the verification button):'
-        }</p>
-        ${buildOtpCardHtml(rawCode, 15)}
-        ${
-          roleRaw === 'seller'
-            ? '<p style="font-size:13px;color:#475569;">Once your email is verified, you can sign in to upload any supporting verification documents in your Seller Dashboard while our administrators review your application.</p>'
-            : ''
-        }
-        <p style="font-size:13px;color:#64748B;">If you did not create an account on AIDOOMART, please disregard this email.</p>
-      `,
-      ctaLabel: 'Verify Email Address',
-      ctaUrl: verifyUrl,
-    });
+    const [emailRes, smsRes] = await Promise.all([
+      sendTransactionalEmail({
+        toEmail: email,
+        toName: fullName,
+        subject: 'Welcome to AIDOOMART — Please verify your email address',
+        eventType: `register_${roleRaw}`,
+        dedupKey: `register_${userId}_${rawCode}`,
+        headline: `Welcome to AIDOOMART, ${fullName}!`,
+        bodyHtml: `
+          <p>Hello ${escapeHtml(fullName)},</p>
+          <p>Thank you for registering a <strong>${escapeHtml(roleRaw === 'seller' ? 'Seller' : 'Buyer')}</strong> account on <strong>AIDOOMART</strong>! We are delighted to welcome you to our marketplace.</p>
+          <p>${
+            roleRaw === 'seller'
+              ? 'Before our review team processes your seller application, please confirm your account by entering the 6-digit verification code below (also sent to your phone when SMS is active) or by clicking the button:'
+              : 'To protect your account and get started shopping with verified independent sellers, please confirm your account using the 6-digit verification code below (also sent to your phone when SMS is active) or by clicking the button:'
+          }</p>
+          ${buildOtpCardHtml(rawCode, 15)}
+          ${
+            roleRaw === 'seller'
+              ? '<p style="font-size:13px;color:#475569;">Once your account is verified, you can sign in to upload any supporting verification documents in your Seller Dashboard while our administrators review your application.</p>'
+              : ''
+          }
+          <p style="font-size:13px;color:#64748B;">If you did not create an account on AIDOOMART, please disregard this email.</p>
+        `,
+        ctaLabel: 'Verify Email Address',
+        ctaUrl: verifyUrl,
+      }),
+      sendWelcomeVerifySms({ phone, otpCode: rawCode, expiresMinutes: 15 }),
+    ]);
 
     // New sign-up notifications & seller approval email alerts go strictly to the sole Administrator
     const admins = db.prepare(`SELECT id FROM users WHERE role = 'admin'`).all() as Array<{ id: number }>;
@@ -562,14 +565,23 @@ authRouter.post('/register', authLimiter, async (req: Request, res: Response) =>
       details: roleRaw === 'seller' ? `Status: ${saveAsDraft ? 'Draft' : 'Pending Review'}` : email,
     });
 
+    const registerMsg =
+      emailRes.delivered && smsRes.delivered
+        ? 'Account created. A welcome verification code has been sent to your phone and email address.'
+        : smsRes.delivered
+          ? 'Account created. A welcome verification code has been sent to your phone via SMS.'
+          : emailRes.delivered
+            ? 'Account created. A verification email has been sent to your email address.'
+            : 'Account created, but we could not send your verification code right now. Please try resending in a moment.';
+
     return res.status(201).json({
-      message: emailRes.delivered
-        ? 'Account created. A verification email has been sent to your email address.'
-        : 'Account created, but we could not send your verification email right now. Please try resending in a moment.',
+      message: registerMsg,
       email,
       role: roleRaw,
       emailDelivered: emailRes.delivered,
       emailStatus: emailRes.status,
+      smsDelivered: smsRes.delivered,
+      smsStatus: smsRes.status,
     });
   } catch (err) {
     console.error('Register error:', err);
@@ -654,8 +666,8 @@ authRouter.post('/resend-verification', authLimiter, async (req: Request, res: R
     return res.status(400).json({ error: 'Email address is required.' });
   }
 
-  const user = db.prepare(`SELECT id, full_name, email_verified FROM users WHERE email = ?`).get(email) as
-    | { id: number; full_name: string; email_verified: number }
+  const user = db.prepare(`SELECT id, full_name, phone, email_verified FROM users WHERE email = ?`).get(email) as
+    | { id: number; full_name: string; phone: string | null; email_verified: number }
     | undefined;
 
   if (!user) {
@@ -678,28 +690,42 @@ authRouter.post('/resend-verification', authLimiter, async (req: Request, res: R
   const baseUrl = getAppBaseUrl(req);
   const verifyUrl = `${baseUrl}/verify-email?email=${encodeURIComponent(email)}&code=${encodeURIComponent(rawCode)}`;
 
-  const emailRes = await sendTransactionalEmail({
-    toEmail: email,
-    toName: user.full_name,
-    subject: 'Your AIDOOMART email verification code',
-    eventType: 'resend_verification',
-    headline: 'Confirm Your Email Address',
-    bodyHtml: `
-      <p>Hello ${escapeHtml(user.full_name)},</p>
-      <p>Thank you for joining <strong>AIDOOMART</strong>. As requested, here is a fresh 6-digit verification code to confirm your email address and activate your account:</p>
-      ${buildOtpCardHtml(rawCode, 15)}
-      <p style="font-size:13px;color:#64748B;">You can either enter this code on the verification page or click the button below. If you did not request this email, no further action is needed.</p>
-    `,
-    ctaLabel: 'Verify Email Address',
-    ctaUrl: verifyUrl,
-  });
+  const [emailRes, smsRes] = await Promise.all([
+    sendTransactionalEmail({
+      toEmail: email,
+      toName: user.full_name,
+      subject: 'Your AIDOOMART email verification code',
+      eventType: 'resend_verification',
+      headline: 'Confirm Your Email Address',
+      bodyHtml: `
+        <p>Hello ${escapeHtml(user.full_name)},</p>
+        <p>Thank you for joining <strong>AIDOOMART</strong>. As requested, here is a fresh 6-digit verification code to confirm your account and activate it:</p>
+        ${buildOtpCardHtml(rawCode, 15)}
+        <p style="font-size:13px;color:#64748B;">You can either enter this code on the verification page or click the button below. If you did not request this email, no further action is needed.</p>
+      `,
+      ctaLabel: 'Verify Email Address',
+      ctaUrl: verifyUrl,
+    }),
+    user.phone
+      ? sendWelcomeVerifySms({ phone: user.phone, otpCode: rawCode, expiresMinutes: 15 })
+      : Promise.resolve({ delivered: false, status: 'not_configured' as const }),
+  ]);
+
+  const resendMsg =
+    emailRes.delivered && smsRes.delivered
+      ? 'A new verification code has been sent to your phone and email address.'
+      : smsRes.delivered
+        ? 'A new verification code has been sent to your phone via SMS.'
+        : emailRes.delivered
+          ? 'A new verification email has been sent to your email address.'
+          : 'We could not deliver your verification code right now. Please try again shortly.';
 
   return res.json({
-    message: emailRes.delivered
-      ? 'A new verification email has been sent to your email address.'
-      : 'We could not deliver your verification email right now. Please try again shortly.',
+    message: resendMsg,
     emailDelivered: emailRes.delivered,
     emailStatus: emailRes.status,
+    smsDelivered: smsRes.delivered,
+    smsStatus: smsRes.status,
   });
 });
 

@@ -311,6 +311,16 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
         assert.equal(seenBody.sender, 'AIDOOMART');
         assert.equal(seenBody.is_schedule, false);
         assert.ok(seenBody.message.includes('654321'));
+        assert.ok(seenBody.message.length <= 160, 'Login OTP SMS must fit in 1 SMS credit');
+
+        // Welcome verification SMS must thank the user, include the code, and stay within 1 SMS credit
+        const welcomeSent = await smsMod.sendWelcomeVerifySms({ phone: '0241234567', otpCode: '987654' });
+        assert.equal(welcomeSent.delivered, true);
+        assert.equal(welcomeSent.provider, 'mnotify');
+        assert.match(seenBody.message, /Welcome to AIDOOMART/i);
+        assert.match(seenBody.message, /Thank you for choosing us/i);
+        assert.ok(seenBody.message.includes('987654'));
+        assert.ok(seenBody.message.length <= 160, 'Welcome SMS must fit in 1 SMS credit');
 
         // Network failure must NOT leak the mNotify API key in the error message
         globalThis.fetch = (async () => {
