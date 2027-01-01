@@ -790,17 +790,27 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
             </div>
           )}
 
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 sm:gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-6 gap-3 sm:gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
-              <p className="text-[11px] sm:text-xs text-slate-500">Buyers</p>
+              <p className="text-[11px] sm:text-xs text-slate-500">Active Users</p>
               <p className="text-xl sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
-                {overview.counts.totalBuyers}
+                {overview.counts.totalActiveUsers ??
+                  Number(overview.counts.totalBuyers || 0) + Number(overview.counts.totalSellers || 0)}
+              </p>
+              <p className="text-[10px] sm:text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                {overview.counts.totalBuyers} buyers &middot; {overview.counts.totalSellers} sellers
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
-              <p className="text-[11px] sm:text-xs text-slate-500">Sellers (Approved / Total)</p>
+              <p className="text-[11px] sm:text-xs text-slate-500">Sellers (Approved / Active)</p>
               <p className="text-xl sm:text-2xl font-mono font-bold text-[#0B1F3A] tabular-nums mt-1">
                 {overview.counts.approvedSellers} / {overview.counts.totalSellers}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+              <p className="text-[11px] sm:text-xs text-slate-500">Deleted Accounts</p>
+              <p className="text-xl sm:text-2xl font-mono font-bold text-slate-700 tabular-nums mt-1">
+                {overview.counts.deletedAccounts ?? 0}
               </p>
             </div>
             <button
@@ -822,7 +832,7 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                 {overview.counts.publishedProducts}
               </p>
             </div>
-            <div className="col-span-2 md:col-span-1 bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4">
               <p className="text-[11px] sm:text-xs text-slate-500">Confirmed Volume</p>
               <p className="text-lg sm:text-xl font-mono font-bold text-emerald-700 tabular-nums mt-1">
                 GHS {Number(overview.counts.confirmedPaymentVolume || 0).toFixed(2)}
@@ -865,6 +875,88 @@ export function AdminDashboard({ initialQuery }: AdminDashboardProps) {
                 {overview.counts.disputedRefundRequests || 0} / {overview.counts.pendingRefundRequests || 0}
               </p>
             </button>
+          </div>
+
+          {/* Anonymized Account Deletion Reasons */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-[#0B1F3A]">
+                  Account Deletion Reasons (Anonymous)
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Track why buyers or sellers close their accounts so you can fix delivery, pricing, or checkout issues.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-xs font-mono font-semibold text-slate-700 tabular-nums">
+                {overview.deletionSummary?.totalFeedback ?? 0} response
+                {(overview.deletionSummary?.totalFeedback ?? 0) === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            {(!overview.deletionSummary?.byReason || overview.deletionSummary.byReason.length === 0) ? (
+              <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                No account deletion feedback yet. When a user deletes their account, their selected reason and optional comment will appear here anonymously.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="space-y-2.5">
+                  <p className="text-xs font-semibold text-slate-700">Breakdown by Reason</p>
+                  {overview.deletionSummary.byReason.map((row: { reason: string; count: number }) => {
+                    const total = Math.max(1, Number(overview.deletionSummary?.totalFeedback || 1));
+                    const pct = Math.round((Number(row.count) / total) * 100);
+                    return (
+                      <div key={row.reason} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <span className="text-slate-700 truncate">{row.reason}</span>
+                          <span className="font-mono font-semibold text-[#0B1F3A] tabular-nums shrink-0">
+                            {row.count} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#F97316]"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-slate-700">Recent Feedback Notes</p>
+                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                    {(overview.deletionSummary.recent || []).map(
+                      (item: {
+                        id: number;
+                        userRole: string;
+                        reason: string;
+                        details: string;
+                        createdAt: string;
+                      }) => (
+                        <div key={item.id} className="p-3 text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#0B1F3A]">
+                              {item.reason}
+                            </span>
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 shrink-0">
+                              {item.userRole}
+                            </span>
+                          </div>
+                          {item.details && (
+                            <p className="text-slate-600">{item.details}</p>
+                          )}
+                          <p className="text-[10px] text-slate-400">
+                            {item.createdAt}
+                          </p>
+                        </div>
+                      )
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Platform Configuration */}

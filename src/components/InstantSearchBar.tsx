@@ -98,7 +98,7 @@ export function InstantSearchBar({
   return (
     <div
       ref={containerRef}
-      className={`relative ${isNavbar ? 'w-56 xl:w-72' : isMobileNav ? 'w-full' : 'w-full max-w-2xl mx-auto'}`}
+      className={`relative min-w-0 ${isNavbar ? 'w-full' : isMobileNav ? 'w-full' : 'w-full max-w-2xl mx-auto'}`}
     >
       <form onSubmit={handleSubmit} className="flex gap-2">
         <div className="relative flex-1 min-w-0">

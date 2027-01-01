@@ -169,8 +169,10 @@ function buildOverviewData(viewer?: { id: number; isMainAdmin: boolean }) {
   const counts = db
     .prepare(
       `SELECT
-        (SELECT COUNT(*) FROM users WHERE role = 'buyer') AS totalBuyers,
-        (SELECT COUNT(*) FROM users WHERE role = 'seller') AS totalSellers,
+        (SELECT COUNT(*) FROM users WHERE role = 'buyer' AND email NOT LIKE 'deleted-%@deleted.local') AS totalBuyers,
+        (SELECT COUNT(*) FROM users WHERE role = 'seller' AND email NOT LIKE 'deleted-%@deleted.local') AS totalSellers,
+        (SELECT COUNT(*) FROM users WHERE role IN ('buyer', 'seller') AND email NOT LIKE 'deleted-%@deleted.local') AS totalActiveUsers,
+        (SELECT COUNT(*) FROM users WHERE email LIKE 'deleted-%@deleted.local') AS deletedAccounts,
         (SELECT COUNT(*) FROM seller_profiles WHERE application_status IN ('Pending Review', 'Additional Information Required', 'Draft')) AS pendingSellers,
         (SELECT COUNT(*) FROM seller_profiles WHERE application_status = 'Draft') AS draftSellers,
         (SELECT COUNT(*) FROM seller_profiles WHERE application_status = 'Approved') AS approvedSellers,
@@ -232,8 +234,33 @@ function buildOverviewData(viewer?: { id: number; isMainAdmin: boolean }) {
 
   const modSettings = getModerationSettings();
 
+  const deletionByReason = db
+    .prepare(
+      `SELECT reason, COUNT(*) AS count
+       FROM account_deletion_feedback
+       GROUP BY reason
+       ORDER BY count DESC, reason ASC`
+    )
+    .all() as Array<{ reason: string; count: number }>;
+
+  const deletionRecent = db
+    .prepare(
+      `SELECT id, user_role AS userRole, reason, details, created_at AS createdAt
+       FROM account_deletion_feedback
+       ORDER BY id DESC
+       LIMIT 25`
+    )
+    .all();
+
+  const totalFeedback = deletionByReason.reduce((sum, row) => sum + Number(row.count || 0), 0);
+
   return {
     counts,
+    deletionSummary: {
+      totalFeedback,
+      byReason: deletionByReason,
+      recent: deletionRecent,
+    },
     emailLogs,
     activityLogs,
     settings: {

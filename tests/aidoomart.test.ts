@@ -268,6 +268,7 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
       assert.equal(smsMod.normalizeGhanaPhoneForSms('233551234567'), '233551234567');
       assert.equal(smsMod.normalizeGhanaPhoneForSms('123'), null);
       assert.equal(smsMod.normalizeGhanaPhoneForMnotify('+233 24 123 4567'), '0241234567');
+      assert.equal(smsMod.normalizeGhanaPhoneForMnotify('+2330241234567'), '0241234567');
       assert.equal(smsMod.normalizeGhanaPhoneForMnotify('0201234567'), '0201234567');
 
       const origFetch = globalThis.fetch;
@@ -524,7 +525,7 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
       });
       assert.equal(badDeleteConfirm.status, 400);
 
-      const blockedDelete = await fetch(`${baseUrl}/api/auth/delete-account`, {
+      const missingReasonDelete = await fetch(`${baseUrl}/api/auth/delete-account`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -532,6 +533,20 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
           'X-CSRF-Token': csrfToken,
         },
         body: JSON.stringify({ confirmText: 'DELETE' }),
+      });
+      assert.equal(missingReasonDelete.status, 400);
+
+      const blockedDelete = await fetch(`${baseUrl}/api/auth/delete-account`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookie,
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify({
+          confirmText: 'DELETE',
+          reason: 'Delivery was too slow or had issues',
+        }),
       });
       assert.equal(blockedDelete.status, 409);
 
@@ -580,9 +595,21 @@ describe('AIDOOMART Five-Pillar Verification Suite', () => {
           Cookie: cookie,
           'X-CSRF-Token': csrfToken,
         },
-        body: JSON.stringify({ confirmText: 'DELETE' }),
+        body: JSON.stringify({
+          confirmText: 'DELETE',
+          reason: 'Delivery was too slow or had issues',
+          details: 'Courier arrived late during rain.',
+        }),
       });
       assert.equal(delOk.status, 200);
+
+      const feedbackRow = dbMod.db
+        .prepare(`SELECT user_role, reason, details FROM account_deletion_feedback ORDER BY id DESC LIMIT 1`)
+        .get() as { user_role: string; reason: string; details: string } | undefined;
+      assert.ok(feedbackRow);
+      assert.equal(feedbackRow.user_role, 'buyer');
+      assert.equal(feedbackRow.reason, 'Delivery was too slow or had issues');
+      assert.equal(feedbackRow.details, 'Courier arrived late during rain.');
 
       const deletedRow = dbMod.db
         .prepare(`SELECT email, full_name, phone, account_status FROM users WHERE id = ?`)

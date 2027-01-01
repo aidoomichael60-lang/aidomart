@@ -2,6 +2,17 @@ import React, { useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 
+const DELETION_REASONS = [
+  'Delivery was too slow or had issues',
+  'Product quality or seller experience',
+  'Prices or delivery fees were too high',
+  'Payment or checkout trouble',
+  'Privacy or security concerns',
+  'Creating a different account',
+  'No longer need the account',
+  'Other',
+] as const;
+
 interface DeleteAccountCardProps {
   role: 'buyer' | 'seller';
   onDeleted: () => Promise<void> | void;
@@ -9,13 +20,26 @@ interface DeleteAccountCardProps {
 
 export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const [reason, setReason] = useState('');
+  const [details, setDetails] = useState('');
   const [confirmText, setConfirmText] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  const resetForm = () => {
+    setReason('');
+    setDetails('');
+    setConfirmText('');
+    setError('');
+  };
+
   const handleDelete = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!reason) {
+      setError('Please select a reason for closing your account.');
+      return;
+    }
     if (confirmText.trim().toUpperCase() !== 'DELETE') {
       setError('Please type DELETE to confirm.');
       return;
@@ -25,7 +49,11 @@ export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
     try {
       await apiRequest('/api/auth/delete-account', {
         method: 'POST',
-        body: { confirmText: confirmText.trim().toUpperCase() },
+        body: {
+          confirmText: confirmText.trim().toUpperCase(),
+          reason,
+          details: details.trim(),
+        },
       });
       await onDeleted();
     } catch (err: any) {
@@ -54,8 +82,7 @@ export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
             type="button"
             onClick={() => {
               setExpanded(true);
-              setError('');
-              setConfirmText('');
+              resetForm();
             }}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold shrink-0"
           >
@@ -72,6 +99,44 @@ export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
             <p>
               All active orders must be completed or cancelled first. Anonymized order receipts may be retained solely as required for accounting and legal obligations.
             </p>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Why are you leaving? *
+              </label>
+              <select
+                required
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                className="w-full max-w-md px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-red-500"
+              >
+                <option value="">Select a reason...</option>
+                {DELETION_REASONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                How can we improve? (Optional)
+              </label>
+              <textarea
+                rows={2}
+                maxLength={300}
+                value={details}
+                onChange={(e) => setDetails(e.target.value)}
+                placeholder="Share any delivery, pricing, or service issues so we can fix them..."
+                className="w-full max-w-md px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-red-500"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Saved anonymously without your name, email address, or phone number.
+              </p>
+            </div>
           </div>
 
           <div>
@@ -97,7 +162,7 @@ export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="submit"
-              disabled={submitting || confirmText.trim().toUpperCase() !== 'DELETE'}
+              disabled={submitting || !reason || confirmText.trim().toUpperCase() !== 'DELETE'}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -108,8 +173,7 @@ export function DeleteAccountCard({ role, onDeleted }: DeleteAccountCardProps) {
               disabled={submitting}
               onClick={() => {
                 setExpanded(false);
-                setConfirmText('');
-                setError('');
+                resetForm();
               }}
               className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
             >

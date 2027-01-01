@@ -590,6 +590,14 @@ export function initDatabase() {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(review_id, reporter_key)
     );
+
+    CREATE TABLE IF NOT EXISTS account_deletion_feedback (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_role TEXT NOT NULL CHECK (user_role IN ('buyer', 'seller')),
+      reason TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe schema migrations for existing SQLite databases

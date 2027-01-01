@@ -20,6 +20,9 @@ export function normalizeGhanaPhoneForSms(rawPhone: string | null | undefined): 
   if (digits.length === 10 && digits.startsWith('0')) {
     return `233${digits.slice(1)}`;
   }
+  if (digits.length === 13 && digits.startsWith('2330')) {
+    return `233${digits.slice(4)}`;
+  }
   if (digits.length === 12 && digits.startsWith('233')) {
     return digits;
   }
@@ -27,6 +30,15 @@ export function normalizeGhanaPhoneForSms(rawPhone: string | null | undefined): 
     return `233${digits}`;
   }
   return null;
+}
+
+function logSmsWarning(provider: SmsProvider, detail: string, secretToRedact?: string) {
+  let safeDetail = String(detail || '').replace(/\s+/g, ' ').slice(0, 180);
+  if (secretToRedact) {
+    safeDetail = safeDetail.split(secretToRedact).join('[REDACTED]');
+    safeDetail = safeDetail.split(encodeURIComponent(secretToRedact)).join('[REDACTED]');
+  }
+  console.warn(`[SMS:${provider}] ${safeDetail}`);
 }
 
 /**
@@ -78,6 +90,7 @@ async function sendViaMnotify(params: {
 
   const recipient = normalizeGhanaPhoneForMnotify(params.phone);
   if (!recipient) {
+    logSmsWarning('mnotify', 'Skipped SMS because phone number is not a valid Ghana number.', apiKey);
     return { delivered: false, status: 'invalid_phone', provider: 'mnotify' };
   }
 
@@ -101,7 +114,19 @@ async function sendViaMnotify(params: {
       signal: AbortSignal.timeout(8000),
     });
 
+    const payload = (await resp.json().catch(() => ({}))) as {
+      status?: string;
+      code?: string | number;
+      message?: string;
+      summary?: { total_sent?: number };
+    };
+
     if (!resp.ok) {
+      logSmsWarning(
+        'mnotify',
+        `HTTP ${resp.status} code=${String(payload?.code ?? '')} msg=${String(payload?.message || '')} sender=${sender}`,
+        apiKey
+      );
       return {
         delivered: false,
         status: 'failed',
@@ -110,11 +135,6 @@ async function sendViaMnotify(params: {
       };
     }
 
-    const payload = (await resp.json().catch(() => ({}))) as {
-      status?: string;
-      code?: string | number;
-      summary?: { total_sent?: number };
-    };
     const codeStr = String(payload?.code ?? '');
     const statusStr = String(payload?.status || '').toLowerCase();
     const accepted =
@@ -122,6 +142,11 @@ async function sendViaMnotify(params: {
       (statusStr === 'success' && (payload?.summary?.total_sent ?? 1) > 0);
 
     if (!accepted) {
+      logSmsWarning(
+        'mnotify',
+        `Rejected code=${codeStr} status=${statusStr} msg=${String(payload?.message || '')} sender=${sender}`,
+        apiKey
+      );
       return {
         delivered: false,
         status: 'failed',
@@ -133,11 +158,13 @@ async function sendViaMnotify(params: {
     return { delivered: true, status: 'sent', provider: 'mnotify' };
   } catch (err: any) {
     // Never include err.message here because mNotify authenticates via URL query parameter.
+    const reason = err?.name === 'TimeoutError' ? 'SMS request timed out.' : 'SMS gateway unreachable.';
+    logSmsWarning('mnotify', reason, apiKey);
     return {
       delivered: false,
       status: 'failed',
       provider: 'mnotify',
-      error: err?.name === 'TimeoutError' ? 'SMS request timed out.' : 'SMS gateway unreachable.',
+      error: reason,
     };
   }
 }
@@ -177,6 +204,7 @@ async function sendViaArkesel(params: {
     });
 
     if (!resp.ok) {
+      logSmsWarning('arkesel', `HTTP ${resp.status} sender=${sender}`, apiKey);
       return {
         delivered: false,
         status: 'failed',
@@ -185,8 +213,9 @@ async function sendViaArkesel(params: {
       };
     }
 
-    const payload = (await resp.json().catch(() => ({}))) as { status?: string };
+    const payload = (await resp.json().catch(() => ({}))) as { status?: string; message?: string };
     if (String(payload?.status || '').toLowerCase() === 'error') {
+      logSmsWarning('arkesel', `Rejected msg=${String(payload?.message || '')} sender=${sender}`, apiKey);
       return {
         delivered: false,
         status: 'failed',
@@ -197,11 +226,13 @@ async function sendViaArkesel(params: {
 
     return { delivered: true, status: sandbox ? 'sandbox' : 'sent', provider: 'arkesel' };
   } catch (err: any) {
+    const reason = err?.name === 'TimeoutError' ? 'SMS request timed out.' : 'SMS gateway unreachable.';
+    logSmsWarning('arkesel', reason, apiKey);
     return {
       delivered: false,
       status: 'failed',
       provider: 'arkesel',
-      error: err?.name === 'TimeoutError' ? 'SMS request timed out.' : 'SMS gateway unreachable.',
+      error: reason,
     };
   }
 }

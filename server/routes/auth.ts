@@ -1427,6 +1427,17 @@ authRouter.patch('/preferences', requireAuth, (req: Request, res: Response) => {
   });
 });
 
+const ALLOWED_DELETION_REASONS = new Set([
+  'Delivery was too slow or had issues',
+  'Product quality or seller experience',
+  'Prices or delivery fees were too high',
+  'Payment or checkout trouble',
+  'Privacy or security concerns',
+  'Creating a different account',
+  'No longer need the account',
+  'Other',
+]);
+
 // Self-service in-app account deletion (Apple App Store 5.1.1(v) & Google Play Data Deletion policy)
 authRouter.post('/delete-account', requireAuth, (req: Request, res: Response) => {
   const user = req.authUser!;
@@ -1443,6 +1454,14 @@ authRouter.post('/delete-account', requireAuth, (req: Request, res: Response) =>
       error: 'Please type DELETE to permanently confirm account deletion.',
     });
   }
+
+  const rawReason = sanitizeText(req.body?.reason, 100);
+  if (!rawReason || !ALLOWED_DELETION_REASONS.has(rawReason)) {
+    return res.status(400).json({
+      error: 'Please select a reason for closing your account so we can improve our service.',
+    });
+  }
+  const feedbackDetails = sanitizeText(req.body?.details, 300);
 
   // Block deletion if user has active orders mid-fulfillment or unresolved disputes
   const activeOrders = db
@@ -1509,6 +1528,11 @@ authRouter.post('/delete-account', requireAuth, (req: Request, res: Response) =>
          WHERE user_id = ?`
       ).run(anonymizedEmail, user.id);
     }
+
+    // Store strictly anonymized exit feedback (no user ID, email, name, or phone attached)
+    db.prepare(
+      `INSERT INTO account_deletion_feedback (user_role, reason, details) VALUES (?, ?, ?)`
+    ).run(user.role, rawReason, feedbackDetails);
 
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(user.id);
     db.prepare(`DELETE FROM known_devices WHERE user_id = ?`).run(user.id);

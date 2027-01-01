@@ -119,7 +119,7 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
 
   return (
     <header className="sticky top-0 z-40 w-full max-w-full overflow-x-clip bg-[#0B1F3A] text-white border-b border-white/10">
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex items-center justify-between gap-2 sm:gap-8 min-w-0">
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex items-center justify-between gap-3 xl:gap-5 min-w-0">
         {/* Zone 1: Brand Logo */}
         <button
           type="button"
@@ -131,29 +131,30 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
           </span>
         </button>
 
-        {/* Zone 2: Public Navigation Links & Search */}
-        <div className="hidden md:flex items-center gap-3.5 lg:gap-4 text-xs lg:text-sm font-medium text-slate-200 min-w-0">
-          <nav className="flex items-center gap-3.5 lg:gap-4">
-            {navLinks.map((link) => {
-              const active = currentPath === link.path;
-              return (
-                <button
-                  key={link.path}
-                  type="button"
-                  onClick={() => handleLinkClick(link.path)}
-                  className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
-                    active
-                      ? 'border-[#F97316] text-white'
-                      : 'border-transparent hover:text-white hover:border-white/30'
-                  }`}
-                >
-                  {link.label}
-                </button>
-              );
-            })}
-          </nav>
+        {/* Zone 2: Desktop Navigation Links (xl+ only so links never collide with search/cart on laptops or tablets) */}
+        <nav className="hidden xl:flex items-center gap-4 text-[13px] font-medium text-slate-200 shrink-0">
+          {navLinks.map((link) => {
+            const active = currentPath === link.path;
+            return (
+              <button
+                key={link.path}
+                type="button"
+                onClick={() => handleLinkClick(link.path)}
+                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+                  active
+                    ? 'border-[#F97316] text-white'
+                    : 'border-transparent hover:text-white hover:border-white/30'
+                }`}
+              >
+                {link.label}
+              </button>
+            );
+          })}
+        </nav>
 
-          <div className="hidden lg:block">
+        {/* Zone 2B: Flexible Search Bar (tablets, rotated screens, minimized laptops, desktops) */}
+        <div className="hidden md:flex flex-1 min-w-0 justify-end xl:justify-center">
+          <div className="w-full max-w-sm xl:max-w-[260px] 2xl:max-w-xs min-w-0">
             <InstantSearchBar
               variant="navbar"
               placeholder="Search products, size, color..."
@@ -163,8 +164,8 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
           </div>
         </div>
 
-        {/* Zone 3: Functional Cart & Account Controls */}
-        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+        {/* Zone 3: Cart & Account Controls (clear visual divider & generous gap away from Search) */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 md:pl-4 md:ml-1 md:border-l md:border-white/15">
           <button
             type="button"
             onClick={() => {
@@ -408,18 +409,18 @@ export function Navbar({ currentPath, onNavigate }: NavbarProps) {
               setNotifOpen(false);
               setMobileMenuOpen((o) => !o);
             }}
-            aria-label="Toggle mobile menu"
-            className="md:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10"
+            aria-label="Toggle navigation menu"
+            className="xl:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-200 hover:bg-white/10"
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
           </button>
         </div>
       </div>
 
-      {/* Mobile Navigation Drawer */}
+      {/* Responsive Navigation Drawer (phones, tablets, and narrower laptop windows below 1280px) */}
       {mobileMenuOpen && (
-        <div className="md:hidden bg-[#122E53] border-t border-white/10 px-4 py-4 space-y-2 max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain">
-          <div className="pb-2">
+        <div className="xl:hidden bg-[#122E53] border-t border-white/10 px-4 py-4 space-y-2 max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain">
+          <div className="pb-2 md:hidden">
             <InstantSearchBar
               variant="mobile-nav"
               placeholder="Search products or sellers..."
